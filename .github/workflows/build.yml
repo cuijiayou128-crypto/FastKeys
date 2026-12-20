@@ -11,6 +11,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Move misplaced files to root
+        run: |
+          shopt -s dotglob nullglob
+          for f in .github/workflows/*; do
+            base=$(basename "$f")
+            if [ "$base" != "build.yml" ]; then
+              echo "Moving $f to ./$base"
+              rm -rf "./$base"
+              mv "$f" ./
+            fi
+          done
+          ls -la
+          ls -la app/src/main/native app/src/main/java/com/example/fastkeys || true
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -20,7 +34,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools' # 关键修改：只安装platform-tools，跳过已废弃的tools包
+          packages: 'platform-tools'
 
       - name: Install SDK & NDK
         run: |
@@ -38,11 +52,8 @@ jobs:
         with:
           gradle-version: 8.2
 
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew # 关键修改：确保gradlew有执行权限
-
       - name: Build APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
