@@ -41,6 +41,13 @@ public class MainActivity extends Activity {
         int p = dp(12);
         root.setPadding(p, p, p, p);
 
+        // 署名
+        TextView credit = new TextView(this);
+        credit.setText("此软件为cjy制作");
+        credit.setTextSize(14);
+        credit.setPadding(0, 0, 0, dp(8));
+        root.addView(credit);
+
         status = new TextView(this);
         status.setText("未启动");
         root.addView(status);
