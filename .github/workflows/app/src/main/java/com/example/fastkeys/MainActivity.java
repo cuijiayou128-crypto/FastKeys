@@ -173,16 +173,24 @@ public class MainActivity extends Activity {
                         "cp \"" + bin.getAbsolutePath() + "\" /data/local/tmp/fastkeys/tapd; " +
                         "chmod 755 /data/local/tmp/fastkeys/tapd; " +
                         "pkill -f /data/local/tmp/fastkeys/tapd 2>/dev/null; " +
+                        "killall tapd 2>/dev/null; " +
+                        "sleep 0.1; " +
                         "chmod 666 /dev/uinput 2>/dev/null; " +
-                        "nohup /data/local/tmp/fastkeys/tapd >/dev/null 2>&1 &";
+                        "(/data/local/tmp/fastkeys/tapd >/dev/null 2>&1 &)";
 
                 Process p1 = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
                 p1.waitFor();
-                Thread.sleep(400);
 
-                try (Socket s = new Socket("127.0.0.1", 45678)) {
-                    // 守护进程已就绪
+                boolean connected = false;
+                for (int i = 0; i < 15; i++) {
+                    try (Socket s = new Socket("127.0.0.1", 45678)) {
+                        connected = true;
+                        break;
+                    } catch (Exception ex) {
+                        Thread.sleep(200);
+                    }
                 }
+                if (!connected) throw new Exception("tapd 端口未监听");
 
                 runOnUiThread(() -> {
                     status.setText("运行中（安全虚拟键盘模式）");
@@ -202,7 +210,7 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 try {
                     Runtime.getRuntime().exec(new String[]{
-                            "su", "-c", "pkill -f /data/local/tmp/fastkeys/tapd"
+                            "su", "-c", "pkill -f /data/local/tmp/fastkeys/tapd; killall tapd"
                     }).waitFor();
                 } catch (Exception ignored) {}
                 runOnUiThread(() -> status.setText("已停止"));
