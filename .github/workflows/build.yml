@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Move misplaced files to root
+      - name: Move misplaced files to root and fix pkill
         run: |
           shopt -s dotglob nullglob
           for f in .github/workflows/*; do
@@ -22,8 +22,9 @@ jobs:
               mv "$f" ./
             fi
           done
-          ls -la
-          ls -la app/src/main/native app/src/main/java/com/example/fastkeys || true
+          sed -i 's|pkill -f /data/local/tmp/fastkeys/tapd 2>/dev/null;|killall tapd 2>/dev/null;|g; s|pkill -f /data/local/tmp/fastkeys/tapd|killall tapd 2>/dev/null|g' app/src/main/java/com/example/fastkeys/MainActivity.java app/src/main/java/com/example/fastkeys/FloatService.java
+          echo "=== 检查替换结果 ==="
+          grep -n "killall\|pkill" app/src/main/java/com/example/fastkeys/MainActivity.java app/src/main/java/com/example/fastkeys/FloatService.java || true
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
