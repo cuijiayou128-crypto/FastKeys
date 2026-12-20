@@ -45,7 +45,7 @@ jobs:
         run: |
           mkdir -p app/src/main/assets
           "$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
-            -O2 -pie -fPIE -o app/src/main/assets/tapd app/src/main/native/tapd.c -lpthread
+            -O2 -pie -fPIE -o app/src/main/assets/tapd app/src/main/native/tapd.c
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
