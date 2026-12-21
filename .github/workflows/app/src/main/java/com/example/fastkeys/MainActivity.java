@@ -1,150 +1,397 @@
 package com.example.fastkeys;
 
-import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
-import android.net.Uri;
-import android.os.Bundle;
-import android.os.Process;
-import android.provider.Settings;
-import android.text.TextUtils;
-import android.util.DisplayMetrics;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.IBinder;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
-import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import rikka.shizuku.Shizuku;
 
-public class MainActivity extends Activity {
+public class FloatService extends Service {
+    WindowManager wm;
     SharedPreferences sp;
-    LinearLayout listBox;
-    TextView status;
-    Button modeBtn, execBtn;
+    Socket sock;
+    OutputStream out;
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    boolean stopped = false;
+
+    int appMode = 0;
+    int execMode = 0;
+    int circleDp = 34;
+
+    LinearLayout clickPanel;
+    View targetCircle;
+    WindowManager.LayoutParams circleLp;
+    int targetX = 540, targetY = 1000;
+    int interval = 20;
+    boolean clicking = false;
+    TextView clickToggle;
+    Process shizukuClickProc;
+
+    List<View> keyViews = new ArrayList<>();
+    List<WindowManager.LayoutParams> keyLps = new ArrayList<>();
 
     @Override
-    protected void onCreate(Bundle b) {
-        super.onCreate(b);
+    public void onCreate() {
+        super.onCreate();
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
+        startForeground(1, buildNotif());
+    }
 
-        if (Process.myUid() == 1000) {
-            sp.edit().putInt("exec_mode", 2).apply();
+    Notification buildNotif() {
+        String ch = "fastkeys";
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            nm.createNotificationChannel(new NotificationChannel(ch, "FastKeys", NotificationManager.IMPORTANCE_LOW));
         }
+        Intent stop = new Intent(this, FloatService.class);
+        stop.setAction("STOP_ALL");
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent pi = PendingIntent.getService(this, 0, stop, flags);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int p = dp(12);
-        root.setPadding(p, p, p, p);
+        Notification.Builder b = new Notification.Builder(this, ch)
+                .setContentTitle("FastKeys 运行中")
+                .setSmallIcon(android.R.drawable.ic_menu_edit)
+                .addAction(new Notification.Action.Builder(null, "停止并退出", pi).build());
+        return b.build();
+    }
 
-        TextView credit = new TextView(this);
-        credit.setText("此软件为cjy制作");
-        credit.setTextSize(14);
-        root.addView(credit);
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && "STOP_ALL".equals(intent.getAction())) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
+        cleanupViews();
+        appMode = sp.getInt("app_mode", 0);
+        execMode = sp.getInt("exec_mode", 0);
+        circleDp = sp.getInt("circle_dp", 34);
+        if (appMode == 0) buildClickMode();
+        else buildMappingMode();
+        return START_STICKY;
+    }
 
-        status = new TextView(this);
-        status.setText("未启动  UID=" + Process.myUid());
-        root.addView(status);
+    boolean isLocalExec() {
+        return execMode == 0 || execMode == 2;
+    }
 
-        LinearLayout top = new LinearLayout(this);
-        top.addView(mkBtn("悬浮窗权限", v -> startActivity(new Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:" + getPackageName())))));
-        top.addView(mkBtn("启动", v -> startFloat()));
-        top.addView(mkBtn("停止", v -> stopAll()));
-        root.addView(top);
+    int overlayType() {
+        return Build.VERSION.SDK_INT >= 26
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+    }
 
-        LinearLayout rowMode = new LinearLayout(this);
-        modeBtn = mkBtn("模式:" + modeName(sp.getInt("app_mode", 0)), v -> {
-            int m = sp.getInt("app_mode", 0) == 0 ? 1 : 0;
-            sp.edit().putInt("app_mode", m).apply();
-            modeBtn.setText("模式:" + modeName(m));
-            refresh();
+    void cleanupViews() {
+        stopClicking();
+        if (clickPanel != null) { try { wm.removeView(clickPanel); } catch (Exception ignored) {} clickPanel = null; }
+        if (targetCircle != null) { try { wm.removeView(targetCircle); } catch (Exception ignored) {} targetCircle = null; }
+        for (View v : keyViews) { try { wm.removeView(v); } catch (Exception ignored) {} }
+        keyViews.clear();
+        keyLps.clear();
+    }
+
+    void buildClickMode() {
+        targetX = sp.getInt("click_x", 540);
+        targetY = sp.getInt("click_y", 1000);
+        interval = sp.getInt("click_ms", 20);
+
+        targetCircle = new View(this);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.OVAL);
+        gd.setColor(0x22FF0000);
+        gd.setStroke(dp(2), 0xCCFF4444);
+        targetCircle.setBackground(gd);
+
+        int size = dp(circleDp);
+        circleLp = new WindowManager.LayoutParams(
+                size, size,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        circleLp.gravity = Gravity.TOP | Gravity.START;
+        circleLp.x = targetX - size / 2;
+        circleLp.y = targetY - size / 2;
+
+        targetCircle.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
+            int startX, startY;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX(); downY = e.getRawY();
+                        startX = circleLp.x; startY = circleLp.y;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        circleLp.x = startX + (int)(e.getRawX() - downX);
+                        circleLp.y = startY + (int)(e.getRawY() - downY);
+                        wm.updateViewLayout(targetCircle, circleLp);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        int s = dp(circleDp);
+                        targetX = circleLp.x + s / 2;
+                        targetY = circleLp.y + s / 2;
+                        sp.edit().putInt("click_x", targetX).putInt("click_y", targetY).apply();
+                        return true;
+                }
+                return false;
+            }
         });
-        execBtn = mkBtn("方式:" + execName(sp.getInt("exec_mode", 0)), v -> {
-            int m = (sp.getInt("exec_mode", 0) + 1) % 3;
-            sp.edit().putInt("exec_mode", m).apply();
-            execBtn.setText("方式:" + execName(m));
+        wm.addView(targetCircle, circleLp);
+
+        clickPanel = new LinearLayout(this);
+        clickPanel.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xCC1A1A1A);
+        bg.setCornerRadius(dp(8));
+        clickPanel.setBackground(bg);
+        clickPanel.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+        clickToggle = new TextView(this);
+        clickToggle.setText("开始连点");
+        clickToggle.setTextColor(Color.WHITE);
+        clickToggle.setPadding(dp(10), dp(6), dp(10), dp(6));
+        clickToggle.setOnClickListener(v -> toggleClicking());
+
+        TextView msBtn = new TextView(this);
+        msBtn.setText(interval + "ms");
+        msBtn.setTextColor(Color.WHITE);
+        msBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        msBtn.setOnClickListener(v -> {
+            interval = interval >= 50 ? 5 : interval + 5;
+            sp.edit().putInt("click_ms", interval).apply();
+            msBtn.setText(interval + "ms");
         });
-        rowMode.addView(modeBtn);
-        rowMode.addView(execBtn);
-        root.addView(rowMode);
 
-        LinearLayout cfg = new LinearLayout(this);
-        cfg.addView(mkBtn("＋添加", v -> editBtn(-1)));
-        cfg.addView(mkBtn("列数:" + sp.getInt("cols", 2), v -> {
-            int c = sp.getInt("cols", 2) % 4 + 1;
-            sp.edit().putInt("cols", c).apply();
-            ((Button) v).setText("列数:" + c);
-        }));
-        cfg.addView(mkBtn("圆大小:" + sp.getInt("circle_dp", 34), v -> {
-            int s = sp.getInt("circle_dp", 34);
-            s = s >= 50 ? 26 : s + 8;
-            sp.edit().putInt("circle_dp", s).apply();
-            ((Button) v).setText("圆大小:" + s);
-        }));
-        root.addView(cfg);
+        TextView close = new TextView(this);
+        close.setText("×");
+        close.setTextColor(Color.parseColor("#FF6666"));
+        close.setPadding(dp(10), dp(6), dp(10), dp(6));
+        close.setOnClickListener(v -> stopEverything());
 
-        TextView tip = new TextView(this);
-        tip.setText("映射模式：每个按键独立悬浮窗，可自由拖动。\n连点器模式：启动后隐藏圆框，停止恢复。\nSystem模式：仅当 UID=1000 时可用，免 su 直接启动。");
-        tip.setTextSize(12);
-        root.addView(tip);
+        clickPanel.addView(clickToggle);
+        clickPanel.addView(msBtn);
+        clickPanel.addView(close);
 
-        ScrollView sv = new ScrollView(this);
-        sv.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
-        listBox = new LinearLayout(this);
-        listBox.setOrientation(LinearLayout.VERTICAL);
-        sv.addView(listBox);
-        root.addView(sv);
-
-        setContentView(root);
-        execBtn.setText("方式:" + execName(sp.getInt("exec_mode", 0)));
-        refresh();
+        WindowManager.LayoutParams panelLp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        panelLp.gravity = Gravity.TOP | Gravity.START;
+        panelLp.x = dp(20);
+        panelLp.y = dp(120);
+        wm.addView(clickPanel, panelLp);
     }
 
-    String modeName(int m) { return m == 0 ? "连点器" : "映射"; }
-    String execName(int m) {
-        if (m == 1) return "Shizuku";
-        if (m == 2) return "System(1000)";
-        return "Root";
+    void toggleClicking() {
+        if (!clicking) {
+            clicking = true;
+            clickToggle.setText("停止");
+            targetCircle.setVisibility(View.GONE);
+            if (isLocalExec()) {
+                send("START_TOUCH " + targetX + " " + targetY + " " + interval);
+            } else {
+                startShizukuClickLoop();
+            }
+        } else {
+            stopClicking();
+        }
     }
 
-    String getCfg() {
-        return sp.getString("btns",
-                "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420");
+    void stopClicking() {
+        clicking = false;
+        if (clickToggle != null) clickToggle.setText("开始连点");
+        if (targetCircle != null) targetCircle.setVisibility(View.VISIBLE);
+        if (isLocalExec()) send("STOP_TOUCH");
+        else stopShizukuClickLoop();
     }
 
-    void refresh() {
-        listBox.removeAllViews();
-        String[] lines = getCfg().split("\n");
+    void startShizukuClickLoop() {
+        stopShizukuClickLoop();
+        try {
+            double sec = Math.max(0.01, interval / 1000.0);
+            String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
+            shizukuClickProc = Shizuku.newProcess(new String[]{"sh", "-c", cmd}, null, null);
+        } catch (Exception ignored) {}
+    }
+
+    void stopShizukuClickLoop() {
+        if (shizukuClickProc != null) {
+            try { shizukuClickProc.destroy(); } catch (Exception ignored) {}
+            shizukuClickProc = null;
+        }
+    }
+
+    void buildMappingMode() {
+        String[] lines = sp.getString("btns",
+                "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420").split("\n");
+
         for (int i = 0; i < lines.length; i++) {
             if (lines[i].trim().isEmpty()) continue;
             final int idx = i;
             String[] q = lines[i].split("\\|", -1);
-            String label = q.length > 0 ? q[0] : "";
+            String label = q.length > 0 ? q[0] : "?";
             String expr = q.length > 1 ? q[1] : "";
             int mode = getInt(q, 2, 0);
             int ms = getInt(q, 3, 20);
-            String modeStr = mode == 1 ? "按住连发" : (mode == 2 ? "开关连发" : "点按");
-            Button it = mkBtn(label + " → " + expr + " [" + modeStr + " " + ms + "ms]", v -> editBtn(idx));
-            it.setOnLongClickListener(v -> { delBtn(idx); return true; });
-            listBox.addView(it);
+            int x = getInt(q, 4, 100);
+            int y = getInt(q, 5, 300 + i * 110);
+
+            Button b = new Button(this);
+            b.setText(label);
+            b.setTextColor(Color.WHITE);
+            b.setTextSize(13);
+            b.setAllCaps(false);
+            b.setPadding(dp(10), dp(4), dp(10), dp(4));
+            GradientDrawable bgb = new GradientDrawable();
+            bgb.setColor(0xCC333333);
+            bgb.setCornerRadius(dp(8));
+            b.setBackground(bgb);
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    dp(68), dp(44),
+                    overlayType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = x;
+            lp.y = y;
+
+            b.setOnTouchListener(new View.OnTouchListener() {
+                float downRawX, downRawY;
+                int startX, startY;
+                boolean moved;
+                long downTime;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getAction()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downRawX = e.getRawX();
+                            downRawY = e.getRawY();
+                            startX = lp.x; startY = lp.y;
+                            moved = false;
+                            downTime = System.currentTimeMillis();
+                            v.setPressed(true);
+                            if (mode == 1 && isLocalExec()) {
+                                int kc = keyCode(expr);
+                                if (kc > 0) send("RAPID_START " + kc + " " + ms);
+                            }
+                            return true;
+                        case MotionEvent.ACTION_MOVE:
+                            int nx = startX + (int)(e.getRawX() - downRawX);
+                            int ny = startY + (int)(e.getRawY() - downRawY);
+                            if (Math.abs(nx - startX) > 6 || Math.abs(ny - startY) > 6) moved = true;
+                            if (moved) {
+                                lp.x = nx; lp.y = ny;
+                                wm.updateViewLayout(v, lp);
+                            }
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            v.setPressed(false);
+                            if (moved) {
+                                saveKeyPos(idx, lp.x, lp.y);
+                                return true;
+                            }
+                            if (mode == 1) {
+                                if (isLocalExec()) send("RAPID_STOP");
+                            } else if (mode == 2) {
+                                if (isDoubleClick(downTime)) {
+                                    triggerKey(expr);
+                                } else {
+                                    if (runningRapidExpr != null && runningRapidExpr.equals(expr)) {
+                                        runningRapidExpr = null;
+                                        if (isLocalExec()) send("RAPID_STOP");
+                                    } else {
+                                        runningRapidExpr = expr;
+                                        int kc = keyCode(expr);
+                                        if (isLocalExec() && kc > 0) send("RAPID_START " + kc + " " + ms);
+                                    }
+                                }
+                            } else {
+                                triggerKey(expr);
+                            }
+                            return true;
+                    }
+                    return false;
+                }
+            });
+
+            keyViews.add(b);
+            keyLps.add(lp);
+            wm.addView(b, lp);
         }
+    }
+
+    String runningRapidExpr = null;
+    long lastTapTime = 0;
+
+    boolean isDoubleClick(long t) {
+        boolean dbl = (t - lastTapTime) < 300;
+        lastTapTime = t;
+        return dbl;
+    }
+
+    void saveKeyPos(int idx, int x, int y) {
+        String[] lines = sp.getString("btns",
+                "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420").split("\n");
+        if (idx < 0 || idx >= lines.length) return;
+        String[] q = lines[idx].split("\\|", -1);
+        while (q.length < 6) q = appendStr(q, "0");
+        q[4] = String.valueOf(x);
+        q[5] = String.valueOf(y);
+        lines[idx] = joinStr(q, "|");
+        sp.edit().putString("btns", joinStr(lines, "\n")).apply();
+    }
+
+    String[] appendStr(String[] arr, String v) {
+        String[] r = new String[arr.length + 1];
+        System.arraycopy(arr, 0, r, 0, arr.length);
+        r[arr.length] = v;
+        return r;
+    }
+
+    String joinStr(String[] arr, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(arr[i]);
+        }
+        return sb.toString();
     }
 
     int getInt(String[] q, int idx, int def) {
@@ -152,216 +399,123 @@ public class MainActivity extends Activity {
         try { return Integer.parseInt(q[idx]); } catch (Exception e) { return def; }
     }
 
-    void delBtn(int idx) {
-        List<String> ls = new ArrayList<>(Arrays.asList(getCfg().split("\n")));
-        if (idx >= 0 && idx < ls.size()) ls.remove(idx);
-        sp.edit().putString("btns", TextUtils.join("\n", ls)).apply();
-        refresh();
-    }
-
-    void editBtn(int idx) {
-        List<String> ls = new ArrayList<>(Arrays.asList(getCfg().split("\n")));
-        String cur = (idx >= 0 && idx < ls.size()) ? ls.get(idx) : "新键|Q|0|20|100|300";
-        String[] q = cur.split("\\|", -1);
-
-        int mode = getInt(q, 2, 0);
-        int ms = getInt(q, 3, 20);
-
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-
-        EditText e1 = new EditText(this);
-        e1.setHint("显示文字");
-        e1.setText(q.length > 0 ? q[0] : "");
-
-        EditText e2 = new EditText(this);
-        e2.setHint("按键：Q / SPACE / CTRL+E / W,A,S,D");
-        e2.setText(q.length > 1 ? q[1] : "");
-
-        RadioGroup rg = new RadioGroup(this);
-        RadioButton rb0 = new RadioButton(this); rb0.setText("点按"); rb0.setId(1);
-        RadioButton rb1 = new RadioButton(this); rb1.setText("按住连发"); rb1.setId(2);
-        RadioButton rb2 = new RadioButton(this); rb2.setText("点击开关连发"); rb2.setId(3);
-        rg.addView(rb0); rg.addView(rb1); rg.addView(rb2);
-        rg.check(mode == 1 ? 2 : (mode == 2 ? 3 : 1));
-
-        EditText e3 = new EditText(this);
-        e3.setHint("间隔 ms");
-        e3.setText(String.valueOf(ms));
-
-        ll.addView(e1); ll.addView(e2); ll.addView(rg); ll.addView(e3);
-
-        new AlertDialog.Builder(this)
-                .setTitle(idx >= 0 ? "编辑按键" : "添加按键")
-                .setView(ll)
-                .setPositiveButton("保存", (d, w) -> {
-                    int checked = rg.getCheckedRadioButtonId();
-                    int newMode = checked == 2 ? 1 : (checked == 3 ? 2 : 0);
-                    int newMs = getInt(new String[]{e3.getText().toString()}, 0, 20);
-                    if (newMs < 5) newMs = 5;
-                    int x = getInt(q, 4, 100);
-                    int y = getInt(q, 5, 300);
-                    String line = e1.getText().toString().trim() + "|" +
-                            e2.getText().toString().trim() + "|" +
-                            newMode + "|" + newMs + "|" + x + "|" + y;
-                    if (idx >= 0 && idx < ls.size()) ls.set(idx, line);
-                    else ls.add(line);
-                    sp.edit().putString("btns", TextUtils.join("\n", ls)).apply();
-                    refresh();
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    void startFloat() {
-        if (!Settings.canDrawOverlays(this)) {
-            toast("先点【悬浮窗权限】开启权限");
-            return;
-        }
-
-        int execMode = sp.getInt("exec_mode", 0);
-        if (execMode == 2) startSystemMode();
-        else if (execMode == 0) startRootMode();
-        else startShizukuMode();
-    }
-
-    void startSystemMode() {
-        if (Process.myUid() != 1000) {
-            status.setText("失败: 当前 UID=" + Process.myUid() + "，不是 1000(system)");
-            return;
-        }
-        status.setText("初始化 System 模式...");
-        new Thread(() -> {
-            try {
-                File bin = new File(getFilesDir(), "tapd_sys");
-                try (InputStream in = getAssets().open("tapd");
-                     OutputStream out = new FileOutputStream(bin)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+    void triggerKey(String expr) {
+        if (isLocalExec()) {
+            if (expr.contains("+")) {
+                StringBuilder sb = new StringBuilder("COMBO");
+                for (String p : expr.split("\\+")) {
+                    int c = keyCode(p);
+                    if (c > 0) sb.append(" ").append(c);
                 }
-                bin.setReadable(true, false);
-                bin.setExecutable(true, false);
-
-                DisplayMetrics dm = new DisplayMetrics();
-                getWindowManager().getDefaultDisplay().getRealMetrics(dm);
-                int w = dm.widthPixels, h = dm.heightPixels;
-
-                ProcessBuilder pb = new ProcessBuilder(
-                        bin.getAbsolutePath(), String.valueOf(w), String.valueOf(h));
-                pb.redirectErrorStream(true);
-                pb.start();
-
-                boolean connected = false;
-                for (int i = 0; i < 15; i++) {
-                    try (Socket s = new Socket("127.0.0.1", 45678)) {
-                        connected = true;
-                        break;
-                    } catch (Exception ex) {
-                        Thread.sleep(200);
-                    }
+                send(sb.toString());
+            } else if (expr.contains(",")) {
+                StringBuilder sb = new StringBuilder("SEQ");
+                for (String p : expr.split(",")) {
+                    int c = keyCode(p);
+                    if (c > 0) sb.append(" ").append(c);
                 }
-                if (!connected) throw new Exception("tapd 端口未监听");
-
-                runOnUiThread(() -> {
-                    status.setText("运行中（System UID 1000）");
-                    startService(new Intent(this, FloatService.class));
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> status.setText("System失败: " + e.getMessage()));
+                send(sb.toString());
+            } else {
+                int c = keyCode(expr);
+                if (c > 0) send("TAP " + c);
             }
-        }).start();
-    }
-
-    void startRootMode() {
-        status.setText("初始化 Root...");
-        new Thread(() -> {
-            try {
-                Process p0 = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
-                p0.waitFor();
-                if (p0.exitValue() != 0) throw new Exception("未获得 root");
-
-                File bin = new File(getFilesDir(), "tapd.bin");
-                try (InputStream in = getAssets().open("tapd");
-                     OutputStream out = new FileOutputStream(bin)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                }
-
-                DisplayMetrics dm = new DisplayMetrics();
-                getWindowManager().getDefaultDisplay().getRealMetrics(dm);
-                int w = dm.widthPixels, h = dm.heightPixels;
-
-                String cmd =
-                        "mkdir -p /data/local/tmp/fastkeys; " +
-                        "cp \"" + bin.getAbsolutePath() + "\" /data/local/tmp/fastkeys/tapd; " +
-                        "chmod 755 /data/local/tmp/fastkeys/tapd; " +
-                        "killall tapd 2>/dev/null; " +
-                        "sleep 0.1; " +
-                        "chmod 666 /dev/uinput 2>/dev/null; " +
-                        "(/data/local/tmp/fastkeys/tapd " + w + " " + h + " >/dev/null 2>&1 &)";
-
-                Process p1 = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-                p1.waitFor();
-
-                boolean connected = false;
-                for (int i = 0; i < 15; i++) {
-                    try (Socket s = new Socket("127.0.0.1", 45678)) {
-                        connected = true;
-                        break;
-                    } catch (Exception ex) {
-                        Thread.sleep(200);
-                    }
-                }
-                if (!connected) throw new Exception("tapd 端口未监听");
-
-                runOnUiThread(() -> {
-                    status.setText("运行中（Root）");
-                    startService(new Intent(this, FloatService.class));
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> status.setText("失败: " + e.getMessage()));
+        } else {
+            String key = keyName(expr);
+            if (key != null) {
+                try {
+                    Shizuku.newProcess(new String[]{"input", "keyevent", key}, null, null);
+                } catch (Exception ignored) {}
             }
-        }).start();
-    }
-
-    void startShizukuMode() {
-        status.setText("检查 Shizuku...");
-        try {
-            if (!Shizuku.pingBinder()) throw new Exception("Shizuku 未运行");
-            if (Shizuku.isPreV11() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(1001);
-                status.setText("请在 Shizuku 弹窗点允许后再点启动");
-                return;
-            }
-            status.setText("运行中（Shizuku）");
-            startService(new Intent(this, FloatService.class));
-        } catch (Exception e) {
-            status.setText("失败: " + e.getMessage());
         }
     }
 
-    void stopAll() {
-        Intent i = new Intent(this, FloatService.class);
-        i.setAction("STOP_ALL");
-        startService(i);
-        new Thread(() -> {
+    int keyCode(String s) {
+        s = s.trim().toUpperCase();
+        if (s.equals("CTRL")) return 29;
+        if (s.equals("SHIFT")) return 42;
+        if (s.equals("ALT")) return 56;
+        if (s.equals("SPACE") || s.equals("空格")) return 57;
+        if (s.equals("ENTER") || s.equals("回车")) return 28;
+        if (s.equals("ESC")) return 1;
+        if (s.equals("TAB")) return 15;
+        if (s.equals("BACKSPACE")) return 14;
+        if (s.equals("UP") || s.equals("上")) return 103;
+        if (s.equals("DOWN") || s.equals("下")) return 108;
+        if (s.equals("LEFT") || s.equals("左")) return 105;
+        if (s.equals("RIGHT") || s.equals("右")) return 106;
+        if (s.length() == 1) {
+            char c = s.charAt(0);
+            if (c >= 'A' && c <= 'Z') {
+                int[] m = {30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44};
+                return m[c - 'A'];
+            }
+            if (c >= '1' && c <= '9') return 2 + (c - '1');
+            if (c == '0') return 11;
+        }
+        return -1;
+    }
+
+    String keyName(String s) {
+        s = s.trim().toUpperCase();
+        if (s.length() == 1) {
+            char c = s.charAt(0);
+            if (c >= 'A' && c <= 'Z') return "KEYCODE_" + c;
+            if (c >= '0' && c <= '9') return "KEYCODE_" + c;
+        }
+        if (s.equals("SPACE") || s.equals("空格")) return "KEYCODE_SPACE";
+        if (s.equals("ENTER") || s.equals("回车")) return "KEYCODE_ENTER";
+        return "KEYCODE_" + s;
+    }
+
+    void stopEverything() {
+        if (stopped) return;
+        stopped = true;
+        send("STOP_TOUCH");
+        send("RAPID_STOP");
+        send("EXIT");
+        stopShizukuClickLoop();
+        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        if (execMode == 0) {
             try {
-                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall tapd 2>/dev/null"}).waitFor();
+                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall tapd 2>/dev/null"});
             } catch (Exception ignored) {}
-            runOnUiThread(() -> status.setText("已停止"));
-        }).start();
+        }
+        stopSelf();
     }
 
-    Button mkBtn(String t, View.OnClickListener l) {
-        Button b = new Button(this);
-        b.setText(t);
-        b.setAllCaps(false);
-        b.setOnClickListener(l);
-        return b;
+    void send(String cmd) {
+        exec.execute(() -> {
+            try {
+                if (sock == null || sock.isClosed()) {
+                    sock = new Socket("127.0.0.1", 45678);
+                    out = sock.getOutputStream();
+                }
+                out.write((cmd + "\n").getBytes());
+                out.flush();
+            } catch (Exception e) {
+                try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+                sock = null; out = null;
+            }
+        });
     }
 
-    void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
     int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density); }
+
+    @Override
+    public void onDestroy() {
+        if (!stopped) {
+            stopped = true;
+            send("STOP_TOUCH");
+            send("RAPID_STOP");
+            send("EXIT");
+            stopShizukuClickLoop();
+            try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        }
+        cleanupViews();
+        exec.shutdown();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
 }
