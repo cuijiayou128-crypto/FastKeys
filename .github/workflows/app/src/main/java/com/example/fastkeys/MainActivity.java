@@ -2,6 +2,7 @@ package com.example.fastkeys;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -11,6 +12,7 @@ import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -20,10 +22,13 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,9 +47,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
 
-        if (android.os.Process.myUid() == 1000) {
-            sp.edit().putInt("exec_mode", 2).apply();
-        }
+        detectPrivilege();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -57,13 +60,14 @@ public class MainActivity extends Activity {
         root.addView(credit);
 
         status = new TextView(this);
-        status.setText("未启动  UID=" + android.os.Process.myUid());
         root.addView(status);
 
         LinearLayout top = new LinearLayout(this);
         top.addView(mkBtn("悬浮窗权限", v -> startActivity(new Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:" + getPackageName())))));
+        top.addView(mkBtn("输入法设置", v -> startActivity(new Intent(
+                Settings.ACTION_INPUT_METHOD_SETTINGS))));
         top.addView(mkBtn("启动", v -> startFloat()));
         top.addView(mkBtn("停止", v -> stopAll()));
         root.addView(top);
@@ -76,12 +80,16 @@ public class MainActivity extends Activity {
             refresh();
         });
         execBtn = mkBtn("方式:" + execName(sp.getInt("exec_mode", 0)), v -> {
-            int m = (sp.getInt("exec_mode", 0) + 1) % 3;
+            int m = (sp.getInt("exec_mode", 0) + 1) % 4;
             sp.edit().putInt("exec_mode", m).apply();
-            execBtn.setText("方式:" + execName(m));
+            refreshExecLabel();
         });
         rowMode.addView(modeBtn);
         rowMode.addView(execBtn);
+        rowMode.addView(mkBtn("切输入法", v -> {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showInputMethodPicker();
+        }));
         root.addView(rowMode);
 
         LinearLayout cfg = new LinearLayout(this);
@@ -97,10 +105,15 @@ public class MainActivity extends Activity {
             sp.edit().putInt("circle_dp", s).apply();
             ((Button) v).setText("圆大小:" + s);
         }));
+        cfg.addView(mkBtn("刷新权限", v -> {
+            detectPrivilege();
+            refreshExecLabel();
+            toast("已刷新权限状态");
+        }));
         root.addView(cfg);
 
         TextView tip = new TextView(this);
-        tip.setText("映射模式：每个按键独立悬浮窗，可自由拖动。\n连点器模式：启动后隐藏圆框，停止恢复。\nSystem模式：仅当 UID=1000 时可用，免 su 直接启动。");
+        tip.setText("映射模式：每个按键独立悬浮窗，可自由拖动。\n连点器模式：启动后隐藏圆框，停止恢复。\n方式：Root / Shizuku / System(1000) / 输入法(IME)。\nShizuku 特权(UID 1000/0) 会自动走本地 tapd 高速通道。");
         tip.setTextSize(12);
         root.addView(tip);
 
@@ -112,14 +125,61 @@ public class MainActivity extends Activity {
         root.addView(sv);
 
         setContentView(root);
-        execBtn.setText("方式:" + execName(sp.getInt("exec_mode", 0)));
+        refreshExecLabel();
         refresh();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        detectPrivilege();
+        refreshExecLabel();
+    }
+
+    void detectPrivilege() {
+        int selfUid = android.os.Process.myUid();
+        sp.edit().putInt("self_uid", selfUid).apply();
+
+        if (selfUid == 1000) {
+            sp.edit().putInt("exec_mode", 2).apply();
+            return;
+        }
+
+        int suid = -1;
+        try {
+            if (Shizuku.pingBinder()) {
+                suid = Shizuku.getUid();
+            }
+        } catch (Throwable ignored) {
+            suid = -1;
+        }
+        sp.edit().putInt("shizuku_uid", suid).apply();
+    }
+
+    void refreshExecLabel() {
+        int selfUid = android.os.Process.myUid();
+        int suid = sp.getInt("shizuku_uid", -1);
+        String s = "未启动  自身UID=" + selfUid + "  Shizuku=" +
+                (suid < 0 ? "未运行" : ("UID " + suid + (suid == 0 ? "(root)" : suid == 1000 ? "(system)" : suid == 2000 ? "(adb)" : "")));
+        status.setText(s);
+        if (execBtn != null) {
+            execBtn.setText("方式:" + execName(sp.getInt("exec_mode", 0)));
+        }
+    }
+
     String modeName(int m) { return m == 0 ? "连点器" : "映射"; }
+
     String execName(int m) {
-        if (m == 1) return "Shizuku";
+        int suid = sp.getInt("shizuku_uid", -1);
+        if (m == 1) {
+            String tag = "";
+            if (suid == 0) tag = "(root)";
+            else if (suid == 1000) tag = "(system)";
+            else if (suid == 2000) tag = "(adb)";
+            return "Shizuku" + tag;
+        }
         if (m == 2) return "System(1000)";
+        if (m == 3) return "输入法(IME)";
         return "Root";
     }
 
@@ -212,33 +272,60 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    boolean isImeEnabled() {
+        String enabled = Settings.Secure.getString(
+                getContentResolver(), Settings.Secure.ENABLED_INPUT_METHODS);
+        return enabled != null && enabled.contains(getPackageName());
+    }
+
     void startFloat() {
         if (!Settings.canDrawOverlays(this)) {
             toast("先点【悬浮窗权限】开启权限");
             return;
         }
 
+        detectPrivilege();
+        refreshExecLabel();
+
         int execMode = sp.getInt("exec_mode", 0);
-        if (execMode == 2) startSystemMode();
-        else if (execMode == 0) startRootMode();
-        else startShizukuMode();
+        if (execMode == 3) {
+            if (!isImeEnabled()) {
+                status.setText("请先点【输入法设置】勾选 FastKeys 输入法");
+                startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
+                return;
+            }
+            sp.edit().putBoolean("use_local_tapd", false).apply();
+            status.setText("运行中（输入法 IME）");
+            startService(new Intent(this, FloatService.class));
+        } else if (execMode == 2) {
+            startSystemMode();
+        } else if (execMode == 0) {
+            startRootMode();
+        } else {
+            startShizukuMode();
+        }
     }
 
     void startSystemMode() {
-        if (android.os.Process.myUid() != 1000) {
-            status.setText("失败: 当前 UID=" + android.os.Process.myUid() + "，不是 1000(system)");
+        int selfUid = android.os.Process.myUid();
+        if (selfUid == 1000) {
+            startDirectSystemTapd();
             return;
         }
+        int suid = sp.getInt("shizuku_uid", -1);
+        if ((suid == 1000 || suid == 0) && Shizuku.pingBinder()) {
+            startViaShizukuTapd();
+            return;
+        }
+        status.setText("失败: 自身UID=" + selfUid + "，ShizukuUID=" + suid + "，无 system 权限");
+    }
+
+    void startDirectSystemTapd() {
         status.setText("初始化 System 模式...");
         new Thread(() -> {
             try {
                 File bin = new File(getFilesDir(), "tapd_sys");
-                try (InputStream in = getAssets().open("tapd");
-                     OutputStream out = new FileOutputStream(bin)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                }
+                copyAsset("tapd", bin);
                 bin.setReadable(true, false);
                 bin.setExecutable(true, false);
 
@@ -251,23 +338,68 @@ public class MainActivity extends Activity {
                 pb.redirectErrorStream(true);
                 pb.start();
 
-                boolean connected = false;
-                for (int i = 0; i < 15; i++) {
-                    try (Socket s = new Socket("127.0.0.1", 45678)) {
-                        connected = true;
-                        break;
-                    } catch (Exception ex) {
-                        Thread.sleep(200);
-                    }
-                }
+                boolean connected = waitPort(45678, 15);
                 if (!connected) throw new Exception("tapd 端口未监听");
 
+                sp.edit().putBoolean("use_local_tapd", true).apply();
                 runOnUiThread(() -> {
                     status.setText("运行中（System UID 1000）");
                     startService(new Intent(this, FloatService.class));
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> status.setText("System失败: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    void startViaShizukuTapd() {
+        status.setText("初始化 Shizuku 特权 tapd...");
+        new Thread(() -> {
+            try {
+                File bin = new File(getFilesDir(), "tapd_shizuku.bin");
+                copyAsset("tapd", bin);
+                byte[] bytes = fileToBytes(bin);
+                String b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);
+
+                DisplayMetrics dm = new DisplayMetrics();
+                getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+                int w = dm.widthPixels, h = dm.heightPixels;
+
+                String cmd =
+                        "mkdir -p /data/local/tmp/fastkeys; " +
+                        "printf '%s' '" + b64 + "' | base64 -d > /data/local/tmp/fastkeys/tapd 2>/dev/null || " +
+                        "cp \"" + bin.getAbsolutePath() + "\" /data/local/tmp/fastkeys/tapd; " +
+                        "chmod 755 /data/local/tmp/fastkeys/tapd; " +
+                        "killall tapd 2>/dev/null; " +
+                        "sleep 0.1; " +
+                        "chmod 666 /dev/uinput 2>/dev/null; " +
+                        "(/data/local/tmp/fastkeys/tapd " + w + " " + h + " >/dev/null 2>&1 &)";
+
+                java.lang.Process p = runShizukuCmd(cmd);
+                if (p != null) p.waitFor();
+
+                boolean connected = waitPort(45678, 15);
+                if (!connected) {
+                    int suid = sp.getInt("shizuku_uid", -1);
+                    if (suid == 2000) {
+                        // 普通 ADB shell 权限，退回 input 命令模式
+                        sp.edit().putBoolean("use_local_tapd", false).apply();
+                        runOnUiThread(() -> {
+                            status.setText("运行中（Shizuku ADB 普通模式）");
+                            startService(new Intent(this, FloatService.class));
+                        });
+                        return;
+                    }
+                    throw new Exception("tapd 端口未监听");
+                }
+
+                sp.edit().putBoolean("use_local_tapd", true).apply();
+                runOnUiThread(() -> {
+                    status.setText("运行中（Shizuku 特权 tapd）");
+                    startService(new Intent(this, FloatService.class));
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText("Shizuku失败: " + e.getMessage()));
             }
         }).start();
     }
@@ -281,12 +413,7 @@ public class MainActivity extends Activity {
                 if (p0.exitValue() != 0) throw new Exception("未获得 root");
 
                 File bin = new File(getFilesDir(), "tapd.bin");
-                try (InputStream in = getAssets().open("tapd");
-                     OutputStream out = new FileOutputStream(bin)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                }
+                copyAsset("tapd", bin);
 
                 DisplayMetrics dm = new DisplayMetrics();
                 getWindowManager().getDefaultDisplay().getRealMetrics(dm);
@@ -304,17 +431,10 @@ public class MainActivity extends Activity {
                 java.lang.Process p1 = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
                 p1.waitFor();
 
-                boolean connected = false;
-                for (int i = 0; i < 15; i++) {
-                    try (Socket s = new Socket("127.0.0.1", 45678)) {
-                        connected = true;
-                        break;
-                    } catch (Exception ex) {
-                        Thread.sleep(200);
-                    }
-                }
+                boolean connected = waitPort(45678, 15);
                 if (!connected) throw new Exception("tapd 端口未监听");
 
+                sp.edit().putBoolean("use_local_tapd", true).apply();
                 runOnUiThread(() -> {
                     status.setText("运行中（Root）");
                     startService(new Intent(this, FloatService.class));
@@ -334,11 +454,57 @@ public class MainActivity extends Activity {
                 status.setText("请在 Shizuku 弹窗点允许后再点启动");
                 return;
             }
-            status.setText("运行中（Shizuku）");
-            startService(new Intent(this, FloatService.class));
-        } catch (Exception e) {
+            int suid = Shizuku.getUid();
+            sp.edit().putInt("shizuku_uid", suid).apply();
+            refreshExecLabel();
+
+            if (suid == 1000 || suid == 0) {
+                startViaShizukuTapd();
+            } else {
+                sp.edit().putBoolean("use_local_tapd", false).apply();
+                status.setText("运行中（Shizuku UID " + suid + "）");
+                startService(new Intent(this, FloatService.class));
+            }
+        } catch (Throwable e) {
             status.setText("失败: " + e.getMessage());
         }
+    }
+
+    java.lang.Process runShizukuCmd(String cmd) throws Exception {
+        Method m = Shizuku.class.getMethod("newProcess",
+                String[].class, String[].class, String.class);
+        m.setAccessible(true);
+        return (java.lang.Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+    }
+
+    boolean waitPort(int port, int tries) {
+        for (int i = 0; i < tries; i++) {
+            try (Socket s = new Socket("127.0.0.1", port)) {
+                return true;
+            } catch (Exception ex) {
+                try { Thread.sleep(200); } catch (Exception ignored) {}
+            }
+        }
+        return false;
+    }
+
+    void copyAsset(String name, File dst) throws Exception {
+        try (InputStream in = getAssets().open(name);
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    byte[] fileToBytes(File f) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
+        }
+        return baos.toByteArray();
     }
 
     void stopAll() {
