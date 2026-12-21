@@ -22,12 +22,26 @@ jobs:
               mv "$f" ./
             fi
           done
-          # 关键步骤：直接在项目根目录创建正确的 gradle.properties
-          cat > gradle.properties <<'EOF'
-          android.useAndroidX=true
-          android.enableJetifier=true
-          EOF
-          echo "Checking gradle.properties:"
+
+          # 自动生成输入法资源文件 method.xml，修复找不到资源 xml/method
+          mkdir -p app/src/main/res/xml
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="utf-8"?>' \
+            '<input-method xmlns:android="http://schemas.android.com/apk/res/android"' \
+            '    android:settingsActivity="com.example.fastkeys.MainActivity">' \
+            '    <subtype' \
+            '        android:label="FastKeys"' \
+            '        android:imeSubtypeMode="keyboard"/>' \
+            '</input-method>' > app/src/main/res/xml/method.xml
+
+          # 自动生成 gradle.properties，修复 AndroidX 依赖报错
+          printf '%s\n' \
+            'android.useAndroidX=true' \
+            'android.enableJetifier=true' > gradle.properties
+
+          echo "=== method.xml ==="
+          cat app/src/main/res/xml/method.xml
+          echo "=== gradle.properties ==="
           cat gradle.properties
 
       - name: Set up JDK 17
@@ -58,7 +72,9 @@ jobs:
           gradle-version: 8.2
 
       - name: Build APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          gradle clean --no-daemon
+          gradle assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
