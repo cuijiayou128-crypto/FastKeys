@@ -22,19 +22,36 @@ import android.widget.TextView;
 
 import java.io.OutputStream;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import rikka.shizuku.Shizuku;
+
 public class FloatService extends Service {
     WindowManager wm;
-    LinearLayout panel;
-    LinearLayout body;
-    WindowManager.LayoutParams lp;
     SharedPreferences sp;
     Socket sock;
     OutputStream out;
     ExecutorService exec = Executors.newSingleThreadExecutor();
     boolean stopped = false;
+
+    int appMode = 0;
+    int execMode = 0;
+    int circleDp = 34;
+
+    LinearLayout clickPanel;
+    View targetCircle;
+    WindowManager.LayoutParams circleLp;
+    int targetX = 540, targetY = 1000;
+    int interval = 20;
+    boolean clicking = false;
+    TextView clickToggle;
+    Process shizukuClickProc;
+
+    List<View> keyViews = new ArrayList<>();
+    List<WindowManager.LayoutParams> keyLps = new ArrayList<>();
 
     @Override
     public void onCreate() {
@@ -48,10 +65,8 @@ public class FloatService extends Service {
         String ch = "fastkeys";
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            nm.createNotificationChannel(new NotificationChannel(
-                    ch, "FastKeys", NotificationManager.IMPORTANCE_LOW));
+            nm.createNotificationChannel(new NotificationChannel(ch, "FastKeys", NotificationManager.IMPORTANCE_LOW));
         }
-
         Intent stop = new Intent(this, FloatService.class);
         stop.setAction("STOP_ALL");
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -59,11 +74,9 @@ public class FloatService extends Service {
         PendingIntent pi = PendingIntent.getService(this, 0, stop, flags);
 
         Notification.Builder b = new Notification.Builder(this, ch)
-                .setContentTitle("FastKeys 运行中（安全虚拟键盘）")
+                .setContentTitle("FastKeys 运行中")
                 .setSmallIcon(android.R.drawable.ic_menu_edit)
-                .addAction(new Notification.Action.Builder(
-                        null, "停止并退出", pi).build());
-
+                .addAction(new Notification.Action.Builder(null, "停止并退出", pi).build());
         return b.build();
     }
 
@@ -73,193 +86,346 @@ public class FloatService extends Service {
             stopEverything();
             return START_NOT_STICKY;
         }
-        if (panel != null) {
-            wm.removeView(panel);
-            panel = null;
-        }
-        buildPanel();
+        cleanupViews();
+        appMode = sp.getInt("app_mode", 0);
+        execMode = sp.getInt("exec_mode", 0);
+        circleDp = sp.getInt("circle_dp", 34);
+        if (appMode == 0) buildClickMode();
+        else buildMappingMode();
         return START_STICKY;
     }
 
-    void stopEverything() {
-        if (stopped) return;
-        stopped = true;
-        send("EXIT");
-        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
-        try {
-            Runtime.getRuntime().exec(new String[]{
-                    "su", "-c", "pkill -f /data/local/tmp/fastkeys/tapd"
-            });
-        } catch (Exception ignored) {}
-        stopSelf();
+    boolean isLocalExec() {
+        return execMode == 0 || execMode == 2;
     }
 
-    void buildPanel() {
-        panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xCC1A1A1A);
-        bg.setCornerRadius(dp(10));
-        panel.setBackground(bg);
-        panel.setPadding(dp(6), dp(4), dp(6), dp(6));
-
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-
-        TextView bar = new TextView(this);
-        bar.setText("≡ 拖动 / 折叠");
-        bar.setTextColor(Color.WHITE);
-        bar.setTextSize(11);
-        bar.setGravity(Gravity.CENTER);
-        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
-
-        TextView close = new TextView(this);
-        close.setText(" × ");
-        close.setTextColor(Color.parseColor("#FF6666"));
-        close.setTextSize(14);
-        close.setPadding(dp(10), dp(4), dp(10), dp(6));
-        close.setOnClickListener(v -> stopEverything());
-
-        header.addView(bar);
-        header.addView(close);
-        panel.addView(header);
-
-        body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(body);
-
-        int cols = Math.max(1, sp.getInt("cols", 2));
-        String[] lines = sp.getString("btns", "Q|Q|0\nE|E|0\nW|W|1\n跳|SPACE|0").split("\n");
-
-        LinearLayout row = null;
-        int count = 0;
-        for (String line : lines) {
-            if (line.trim().isEmpty()) continue;
-            String[] q = line.split("\\|", -1);
-            String label = q.length > 0 ? q[0] : "?";
-            String expr = q.length > 1 ? q[1] : "";
-            boolean hold = q.length > 2 && q[2].equals("1");
-
-            if (count % cols == 0) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                body.addView(row);
-            }
-
-            Button b = new Button(this);
-            b.setText(label);
-            b.setTextColor(Color.WHITE);
-            b.setTextSize(14);
-            b.setAllCaps(false);
-            b.setPadding(dp(10), dp(4), dp(10), dp(4));
-
-            GradientDrawable bgb = new GradientDrawable();
-            bgb.setColor(0xFF333333);
-            bgb.setCornerRadius(dp(6));
-            b.setBackground(bgb);
-
-            b.setOnTouchListener((v, e) -> {
-                int kc = keyCode(expr);
-                if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                    v.setPressed(true);
-                    if (hold) {
-                        if (kc > 0) send("DOWN " + kc);
-                    } else {
-                        trigger(expr);
-                    }
-                    return true;
-                } else if (e.getAction() == MotionEvent.ACTION_UP ||
-                        e.getAction() == MotionEvent.ACTION_CANCEL) {
-                    v.setPressed(false);
-                    if (hold && kc > 0) send("UP " + kc);
-                    return true;
-                }
-                return false;
-            });
-
-            row.addView(b);
-            count++;
-        }
-
-        int type = (Build.VERSION.SDK_INT >= 26)
+    int overlayType() {
+        return Build.VERSION.SDK_INT >= 26
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_PHONE;
+    }
 
-        lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                type,
+    void cleanupViews() {
+        stopClicking();
+        if (clickPanel != null) { try { wm.removeView(clickPanel); } catch (Exception ignored) {} clickPanel = null; }
+        if (targetCircle != null) { try { wm.removeView(targetCircle); } catch (Exception ignored) {} targetCircle = null; }
+        for (View v : keyViews) { try { wm.removeView(v); } catch (Exception ignored) {} }
+        keyViews.clear();
+        keyLps.clear();
+    }
+
+    void buildClickMode() {
+        targetX = sp.getInt("click_x", 540);
+        targetY = sp.getInt("click_y", 1000);
+        interval = sp.getInt("click_ms", 20);
+
+        targetCircle = new View(this);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setShape(GradientDrawable.OVAL);
+        gd.setColor(0x22FF0000);
+        gd.setStroke(dp(2), 0xCCFF4444);
+        targetCircle.setBackground(gd);
+
+        int size = dp(circleDp);
+        circleLp = new WindowManager.LayoutParams(
+                size, size,
+                overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
                         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
                         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
+        circleLp.gravity = Gravity.TOP | Gravity.START;
+        circleLp.x = targetX - size / 2;
+        circleLp.y = targetY - size / 2;
 
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = sp.getInt("pos_x", 80);
-        lp.y = sp.getInt("pos_y", 300);
-
-        bar.setOnTouchListener(new View.OnTouchListener() {
-            float downRawX, downRawY;
+        targetCircle.setOnTouchListener(new View.OnTouchListener() {
+            float downX, downY;
             int startX, startY;
-            boolean moved;
-
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getAction()) {
                     case MotionEvent.ACTION_DOWN:
-                        downRawX = e.getRawX();
-                        downRawY = e.getRawY();
-                        startX = lp.x;
-                        startY = lp.y;
-                        moved = false;
+                        downX = e.getRawX(); downY = e.getRawY();
+                        startX = circleLp.x; startY = circleLp.y;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int nx = startX + (int) (e.getRawX() - downRawX);
-                        int ny = startY + (int) (e.getRawY() - downRawY);
-                        if (Math.abs(nx - startX) > 4 || Math.abs(ny - startY) > 4) moved = true;
-                        if (moved) {
-                            lp.x = nx;
-                            lp.y = ny;
-                            wm.updateViewLayout(panel, lp);
-                        }
+                        circleLp.x = startX + (int)(e.getRawX() - downX);
+                        circleLp.y = startY + (int)(e.getRawY() - downY);
+                        wm.updateViewLayout(targetCircle, circleLp);
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (moved) {
-                            sp.edit().putInt("pos_x", lp.x).putInt("pos_y", lp.y).apply();
-                        } else {
-                            boolean show = body.getVisibility() != View.VISIBLE;
-                            body.setVisibility(show ? View.VISIBLE : View.GONE);
-                            bar.setText(show ? "≡ 拖动 / 折叠" : "≡ 展开");
-                        }
+                        int s = dp(circleDp);
+                        targetX = circleLp.x + s / 2;
+                        targetY = circleLp.y + s / 2;
+                        sp.edit().putInt("click_x", targetX).putInt("click_y", targetY).apply();
                         return true;
                 }
                 return false;
             }
         });
+        wm.addView(targetCircle, circleLp);
 
-        wm.addView(panel, lp);
+        clickPanel = new LinearLayout(this);
+        clickPanel.setOrientation(LinearLayout.HORIZONTAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xCC1A1A1A);
+        bg.setCornerRadius(dp(8));
+        clickPanel.setBackground(bg);
+        clickPanel.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+        clickToggle = new TextView(this);
+        clickToggle.setText("开始连点");
+        clickToggle.setTextColor(Color.WHITE);
+        clickToggle.setPadding(dp(10), dp(6), dp(10), dp(6));
+        clickToggle.setOnClickListener(v -> toggleClicking());
+
+        TextView msBtn = new TextView(this);
+        msBtn.setText(interval + "ms");
+        msBtn.setTextColor(Color.WHITE);
+        msBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        msBtn.setOnClickListener(v -> {
+            interval = interval >= 50 ? 5 : interval + 5;
+            sp.edit().putInt("click_ms", interval).apply();
+            msBtn.setText(interval + "ms");
+        });
+
+        TextView close = new TextView(this);
+        close.setText("×");
+        close.setTextColor(Color.parseColor("#FF6666"));
+        close.setPadding(dp(10), dp(6), dp(10), dp(6));
+        close.setOnClickListener(v -> stopEverything());
+
+        clickPanel.addView(clickToggle);
+        clickPanel.addView(msBtn);
+        clickPanel.addView(close);
+
+        WindowManager.LayoutParams panelLp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        panelLp.gravity = Gravity.TOP | Gravity.START;
+        panelLp.x = dp(20);
+        panelLp.y = dp(120);
+        wm.addView(clickPanel, panelLp);
     }
 
-    void trigger(String expr) {
-        if (expr.contains("+")) {
-            StringBuilder sb = new StringBuilder("COMBO");
-            for (String p : expr.split("\\+")) {
-                int c = keyCode(p);
-                if (c > 0) sb.append(" ").append(c);
+    void toggleClicking() {
+        if (!clicking) {
+            clicking = true;
+            clickToggle.setText("停止");
+            targetCircle.setVisibility(View.GONE);
+            if (isLocalExec()) {
+                send("START_TOUCH " + targetX + " " + targetY + " " + interval);
+            } else {
+                startShizukuClickLoop();
             }
-            send(sb.toString());
-        } else if (expr.contains(",")) {
-            StringBuilder sb = new StringBuilder("SEQ");
-            for (String p : expr.split(",")) {
-                int c = keyCode(p);
-                if (c > 0) sb.append(" ").append(c);
-            }
-            send(sb.toString());
         } else {
-            int c = keyCode(expr);
-            if (c > 0) send("TAP " + c);
+            stopClicking();
+        }
+    }
+
+    void stopClicking() {
+        clicking = false;
+        if (clickToggle != null) clickToggle.setText("开始连点");
+        if (targetCircle != null) targetCircle.setVisibility(View.VISIBLE);
+        if (isLocalExec()) send("STOP_TOUCH");
+        else stopShizukuClickLoop();
+    }
+
+    void startShizukuClickLoop() {
+        stopShizukuClickLoop();
+        try {
+            double sec = Math.max(0.01, interval / 1000.0);
+            String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
+            shizukuClickProc = Shizuku.newProcess(new String[]{"sh", "-c", cmd}, null, null);
+        } catch (Exception ignored) {}
+    }
+
+    void stopShizukuClickLoop() {
+        if (shizukuClickProc != null) {
+            try { shizukuClickProc.destroy(); } catch (Exception ignored) {}
+            shizukuClickProc = null;
+        }
+    }
+
+    void buildMappingMode() {
+        String[] lines = sp.getString("btns",
+                "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420").split("\n");
+
+        for (int i = 0; i < lines.length; i++) {
+            if (lines[i].trim().isEmpty()) continue;
+            final int idx = i;
+            String[] q = lines[i].split("\\|", -1);
+            String label = q.length > 0 ? q[0] : "?";
+            String expr = q.length > 1 ? q[1] : "";
+            int mode = getInt(q, 2, 0);
+            int ms = getInt(q, 3, 20);
+            int x = getInt(q, 4, 100);
+            int y = getInt(q, 5, 300 + i * 110);
+
+            Button b = new Button(this);
+            b.setText(label);
+            b.setTextColor(Color.WHITE);
+            b.setTextSize(13);
+            b.setAllCaps(false);
+            b.setPadding(dp(10), dp(4), dp(10), dp(4));
+            GradientDrawable bgb = new GradientDrawable();
+            bgb.setColor(0xCC333333);
+            bgb.setCornerRadius(dp(8));
+            b.setBackground(bgb);
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    dp(68), dp(44),
+                    overlayType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
+                            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = x;
+            lp.y = y;
+
+            b.setOnTouchListener(new View.OnTouchListener() {
+                float downRawX, downRawY;
+                int startX, startY;
+                boolean moved;
+                long downTime;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getAction()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downRawX = e.getRawX();
+                            downRawY = e.getRawY();
+                            startX = lp.x; startY = lp.y;
+                            moved = false;
+                            downTime = System.currentTimeMillis();
+                            v.setPressed(true);
+                            if (mode == 1 && isLocalExec()) {
+                                int kc = keyCode(expr);
+                                if (kc > 0) send("RAPID_START " + kc + " " + ms);
+                            }
+                            return true;
+                        case MotionEvent.ACTION_MOVE:
+                            int nx = startX + (int)(e.getRawX() - downRawX);
+                            int ny = startY + (int)(e.getRawY() - downRawY);
+                            if (Math.abs(nx - startX) > 6 || Math.abs(ny - startY) > 6) moved = true;
+                            if (moved) {
+                                lp.x = nx; lp.y = ny;
+                                wm.updateViewLayout(v, lp);
+                            }
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL:
+                            v.setPressed(false);
+                            if (moved) {
+                                saveKeyPos(idx, lp.x, lp.y);
+                                return true;
+                            }
+                            if (mode == 1) {
+                                if (isLocalExec()) send("RAPID_STOP");
+                            } else if (mode == 2) {
+                                if (isDoubleClick(downTime)) {
+                                    triggerKey(expr);
+                                } else {
+                                    if (runningRapidExpr != null && runningRapidExpr.equals(expr)) {
+                                        runningRapidExpr = null;
+                                        if (isLocalExec()) send("RAPID_STOP");
+                                    } else {
+                                        runningRapidExpr = expr;
+                                        int kc = keyCode(expr);
+                                        if (isLocalExec() && kc > 0) send("RAPID_START " + kc + " " + ms);
+                                    }
+                                }
+                            } else {
+                                triggerKey(expr);
+                            }
+                            return true;
+                    }
+                    return false;
+                }
+            });
+
+            keyViews.add(b);
+            keyLps.add(lp);
+            wm.addView(b, lp);
+        }
+    }
+
+    String runningRapidExpr = null;
+    long lastTapTime = 0;
+
+    boolean isDoubleClick(long t) {
+        boolean dbl = (t - lastTapTime) < 300;
+        lastTapTime = t;
+        return dbl;
+    }
+
+    void saveKeyPos(int idx, int x, int y) {
+        String[] lines = sp.getString("btns",
+                "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420").split("\n");
+        if (idx < 0 || idx >= lines.length) return;
+        String[] q = lines[idx].split("\\|", -1);
+        while (q.length < 6) q = appendStr(q, "0");
+        q[4] = String.valueOf(x);
+        q[5] = String.valueOf(y);
+        lines[idx] = joinStr(q, "|");
+        sp.edit().putString("btns", joinStr(lines, "\n")).apply();
+    }
+
+    String[] appendStr(String[] arr, String v) {
+        String[] r = new String[arr.length + 1];
+        System.arraycopy(arr, 0, r, 0, arr.length);
+        r[arr.length] = v;
+        return r;
+    }
+
+    String joinStr(String[] arr, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length; i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(arr[i]);
+        }
+        return sb.toString();
+    }
+
+    int getInt(String[] q, int idx, int def) {
+        if (q.length <= idx) return def;
+        try { return Integer.parseInt(q[idx]); } catch (Exception e) { return def; }
+    }
+
+    void triggerKey(String expr) {
+        if (isLocalExec()) {
+            if (expr.contains("+")) {
+                StringBuilder sb = new StringBuilder("COMBO");
+                for (String p : expr.split("\\+")) {
+                    int c = keyCode(p);
+                    if (c > 0) sb.append(" ").append(c);
+                }
+                send(sb.toString());
+            } else if (expr.contains(",")) {
+                StringBuilder sb = new StringBuilder("SEQ");
+                for (String p : expr.split(",")) {
+                    int c = keyCode(p);
+                    if (c > 0) sb.append(" ").append(c);
+                }
+                send(sb.toString());
+            } else {
+                int c = keyCode(expr);
+                if (c > 0) send("TAP " + c);
+            }
+        } else {
+            String key = keyName(expr);
+            if (key != null) {
+                try {
+                    Shizuku.newProcess(new String[]{"input", "keyevent", key}, null, null);
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -277,25 +443,44 @@ public class FloatService extends Service {
         if (s.equals("DOWN") || s.equals("下")) return 108;
         if (s.equals("LEFT") || s.equals("左")) return 105;
         if (s.equals("RIGHT") || s.equals("右")) return 106;
-
         if (s.length() == 1) {
             char c = s.charAt(0);
             if (c >= 'A' && c <= 'Z') {
-                int[] m = {
-                        30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49,
-                        24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44
-                };
+                int[] m = {30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44};
                 return m[c - 'A'];
             }
             if (c >= '1' && c <= '9') return 2 + (c - '1');
             if (c == '0') return 11;
-            if (c == '-') return 12;
-            if (c == '=') return 13;
-            if (c == ',') return 51;
-            if (c == '.') return 52;
-            if (c == '/') return 53;
         }
         return -1;
+    }
+
+    String keyName(String s) {
+        s = s.trim().toUpperCase();
+        if (s.length() == 1) {
+            char c = s.charAt(0);
+            if (c >= 'A' && c <= 'Z') return "KEYCODE_" + c;
+            if (c >= '0' && c <= '9') return "KEYCODE_" + c;
+        }
+        if (s.equals("SPACE") || s.equals("空格")) return "KEYCODE_SPACE";
+        if (s.equals("ENTER") || s.equals("回车")) return "KEYCODE_ENTER";
+        return "KEYCODE_" + s;
+    }
+
+    void stopEverything() {
+        if (stopped) return;
+        stopped = true;
+        send("STOP_TOUCH");
+        send("RAPID_STOP");
+        send("EXIT");
+        stopShizukuClickLoop();
+        try { if (sock != null) sock.close(); } catch (Exception ignored) {}
+        if (execMode == 0) {
+            try {
+                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall tapd 2>/dev/null"});
+            } catch (Exception ignored) {}
+        }
+        stopSelf();
     }
 
     void send(String cmd) {
@@ -309,32 +494,28 @@ public class FloatService extends Service {
                 out.flush();
             } catch (Exception e) {
                 try { if (sock != null) sock.close(); } catch (Exception ignored) {}
-                sock = null;
-                out = null;
+                sock = null; out = null;
             }
         });
     }
 
-    int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density);
-    }
+    int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density); }
 
     @Override
     public void onDestroy() {
         if (!stopped) {
             stopped = true;
+            send("STOP_TOUCH");
+            send("RAPID_STOP");
             send("EXIT");
+            stopShizukuClickLoop();
             try { if (sock != null) sock.close(); } catch (Exception ignored) {}
         }
-        if (panel != null) {
-            try { wm.removeView(panel); } catch (Exception ignored) {}
-        }
+        cleanupViews();
         exec.shutdown();
         super.onDestroy();
     }
 
     @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    public IBinder onBind(Intent intent) { return null; }
 }
