@@ -23,17 +23,15 @@ jobs:
             fi
           done
 
-          # 强制确保 FastKeysImeService.java 在正确的源码目录
+          # 关键：强制确保 FastKeysImeService.java 在正确的源码目录
           mkdir -p app/src/main/java/com/example/fastkeys
-          if [ -f ".github/workflows/app/src/main/java/com/example/fastkeys/FastKeysImeService.java" ]; then
-            cp ".github/workflows/app/src/main/java/com/example/fastkeys/FastKeysImeService.java" \
-               "app/src/main/java/com/example/fastkeys/FastKeysImeService.java"
-          fi
-
-          # 检查文件是否存在
+          # 尝试从多个可能的位置查找并复制
+          find . -name "FastKeysImeService.java" -exec cp {} app/src/main/java/com/example/fastkeys/ \;
+          
+          echo "=== 检查 Java 文件 ==="
           ls -la app/src/main/java/com/example/fastkeys/
 
-          # 自动生成 method.xml 和 gradle.properties
+          # 生成 method.xml 和 gradle.properties
           mkdir -p app/src/main/res/xml
           printf '%s\n' \
             '<?xml version="1.0" encoding="utf-8"?>' \
