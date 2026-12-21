@@ -5,7 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -14,6 +17,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -49,13 +53,15 @@ public class FloatService extends Service {
     View targetCircle;
     WindowManager.LayoutParams circleLp;
     int targetX = 540, targetY = 1000;
-    int interval = 20;
+    int interval = 50;
     boolean clicking = false;
     TextView clickToggle;
     Process shizukuClickProc;
 
     Handler imeHandler = new Handler(Looper.getMainLooper());
     Runnable imeClickRun = null;
+
+    BroadcastReceiver screenOffReceiver;
 
     List<View> keyViews = new ArrayList<>();
     List<WindowManager.LayoutParams> keyLps = new ArrayList<>();
@@ -66,6 +72,26 @@ public class FloatService extends Service {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
         startForeground(1, buildNotif());
+
+        screenOffReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                    stopEverything();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(screenOffReceiver, filter);
+        }
+    }
+
+    boolean isScreenOn() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm != null && pm.isInteractive();
     }
 
     Notification buildNotif() {
@@ -93,6 +119,10 @@ public class FloatService extends Service {
             stopEverything();
             return START_NOT_STICKY;
         }
+        if (!isScreenOn()) {
+            stopEverything();
+            return START_NOT_STICKY;
+        }
         cleanupViews();
         appMode = sp.getInt("app_mode", 0);
         execMode = sp.getInt("exec_mode", 0);
@@ -115,6 +145,7 @@ public class FloatService extends Service {
     void cleanupViews() {
         stopClicking();
         stopImeClickLoop();
+        stopTapLoop();
         FastKeysImeService.stopRapid();
         if (clickPanel != null) { try { wm.removeView(clickPanel); } catch (Exception ignored) {} clickPanel = null; }
         if (targetCircle != null) { try { wm.removeView(targetCircle); } catch (Exception ignored) {} targetCircle = null; }
@@ -126,7 +157,7 @@ public class FloatService extends Service {
     void buildClickMode() {
         targetX = sp.getInt("click_x", 540);
         targetY = sp.getInt("click_y", 1000);
-        interval = sp.getInt("click_ms", 20);
+        interval = sp.getInt("click_ms", 50);
 
         targetCircle = new View(this);
         GradientDrawable gd = new GradientDrawable();
@@ -194,7 +225,7 @@ public class FloatService extends Service {
         msBtn.setTextColor(Color.WHITE);
         msBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
         msBtn.setOnClickListener(v -> {
-            interval = interval >= 50 ? 5 : interval + 5;
+            interval = interval >= 200 ? 20 : interval + 20;
             sp.edit().putInt("click_ms", interval).apply();
             msBtn.setText(interval + "ms");
         });
@@ -224,6 +255,11 @@ public class FloatService extends Service {
 
     void toggleClicking() {
         if (!clicking) {
+            if (!isScreenOn()) {
+                Toast.makeText(this, "屏幕已熄灭，无法启动", Toast.LENGTH_SHORT).show();
+                stopEverything();
+                return;
+            }
             if (execMode == 3 && !FastKeysImeService.isReady()) {
                 Toast.makeText(this, "请先切换并选中 FastKeys 输入法", Toast.LENGTH_SHORT).show();
                 return;
@@ -233,13 +269,44 @@ public class FloatService extends Service {
             targetCircle.setVisibility(View.GONE);
             if (execMode == 3) {
                 startImeClickLoop();
-            } else if (isLocalExec()) {
-                send("START_TOUCH " + targetX + " " + targetY + " " + interval);
             } else {
-                startShizukuClickLoop();
+                startTapLoop();
             }
         } else {
             stopClicking();
+        }
+    }
+
+    void startTapLoop() {
+        stopTapLoop();
+        try {
+            double sec = Math.max(0.02, interval / 1000.0);
+            String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
+            if (execMode == 0) {
+                shizukuClickProc = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+            } else if (execMode == 2) {
+                shizukuClickProc = Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd});
+            } else {
+                Method m = Shizuku.class.getMethod("newProcess",
+                        String[].class, String[].class, String.class);
+                m.setAccessible(true);
+                shizukuClickProc = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "启动点击失败: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            stopClicking();
+        }
+    }
+
+    void stopTapLoop() {
+        if (shizukuClickProc != null) {
+            try { shizukuClickProc.destroy(); } catch (Exception ignored) {}
+            shizukuClickProc = null;
+        }
+        if (execMode == 0) {
+            try {
+                Runtime.getRuntime().exec(new String[]{"su", "-c", "pkill -f 'input tap' 2>/dev/null"}).waitFor();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -248,9 +315,12 @@ public class FloatService extends Service {
         imeClickRun = new Runnable() {
             @Override
             public void run() {
-                if (!clicking || execMode != 3) return;
+                if (!clicking || execMode != 3 || !isScreenOn()) {
+                    stopClicking();
+                    return;
+                }
                 FastKeysImeService.sendKey(57);
-                imeHandler.postDelayed(this, Math.max(5, interval));
+                imeHandler.postDelayed(this, Math.max(10, interval));
             }
         };
         imeHandler.post(imeClickRun);
@@ -270,28 +340,8 @@ public class FloatService extends Service {
         if (execMode == 3) {
             stopImeClickLoop();
             FastKeysImeService.stopRapid();
-        } else if (isLocalExec()) {
-            send("STOP_TOUCH");
         } else {
-            stopShizukuClickLoop();
-        }
-    }
-
-    void startShizukuClickLoop() {
-        stopShizukuClickLoop();
-        try {
-            double sec = Math.max(0.01, interval / 1000.0);
-            String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
-            Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
-            m.setAccessible(true);
-            shizukuClickProc = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
-        } catch (Exception ignored) {}
-    }
-
-    void stopShizukuClickLoop() {
-        if (shizukuClickProc != null) {
-            try { shizukuClickProc.destroy(); } catch (Exception ignored) {}
-            shizukuClickProc = null;
+            stopTapLoop();
         }
     }
 
@@ -343,6 +393,10 @@ public class FloatService extends Service {
                 public boolean onTouch(View v, MotionEvent e) {
                     switch (e.getAction()) {
                         case MotionEvent.ACTION_DOWN:
+                            if (!isScreenOn()) {
+                                stopEverything();
+                                return true;
+                            }
                             downRawX = e.getRawX();
                             downRawY = e.getRawY();
                             startX = lp.x; startY = lp.y;
@@ -559,16 +613,15 @@ public class FloatService extends Service {
     void stopEverything() {
         if (stopped) return;
         stopped = true;
-        send("STOP_TOUCH");
         send("RAPID_STOP");
         send("EXIT");
         stopImeClickLoop();
+        stopTapLoop();
         FastKeysImeService.stopRapid();
-        stopShizukuClickLoop();
         try { if (sock != null) sock.close(); } catch (Exception ignored) {}
-        if (execMode == 0) {
+        if (execMode == 0 || execMode == 2) {
             try {
-                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall tapd 2>/dev/null"});
+                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall tapd 2>/dev/null"}).waitFor();
             } catch (Exception ignored) {}
         }
         stopSelf();
@@ -594,14 +647,17 @@ public class FloatService extends Service {
 
     @Override
     public void onDestroy() {
+        if (screenOffReceiver != null) {
+            try { unregisterReceiver(screenOffReceiver); } catch (Exception ignored) {}
+            screenOffReceiver = null;
+        }
         if (!stopped) {
             stopped = true;
-            send("STOP_TOUCH");
             send("RAPID_STOP");
             send("EXIT");
             stopImeClickLoop();
+            stopTapLoop();
             FastKeysImeService.stopRapid();
-            stopShizukuClickLoop();
             try { if (sock != null) sock.close(); } catch (Exception ignored) {}
         }
         cleanupViews();
