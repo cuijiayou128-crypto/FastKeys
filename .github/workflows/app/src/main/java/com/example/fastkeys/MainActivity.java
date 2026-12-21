@@ -7,7 +7,6 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Process;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
@@ -43,7 +42,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
 
-        if (Process.myUid() == 1000) {
+        if (android.os.Process.myUid() == 1000) {
             sp.edit().putInt("exec_mode", 2).apply();
         }
 
@@ -58,7 +57,7 @@ public class MainActivity extends Activity {
         root.addView(credit);
 
         status = new TextView(this);
-        status.setText("未启动  UID=" + Process.myUid());
+        status.setText("未启动  UID=" + android.os.Process.myUid());
         root.addView(status);
 
         LinearLayout top = new LinearLayout(this);
@@ -226,8 +225,8 @@ public class MainActivity extends Activity {
     }
 
     void startSystemMode() {
-        if (Process.myUid() != 1000) {
-            status.setText("失败: 当前 UID=" + Process.myUid() + "，不是 1000(system)");
+        if (android.os.Process.myUid() != 1000) {
+            status.setText("失败: 当前 UID=" + android.os.Process.myUid() + "，不是 1000(system)");
             return;
         }
         status.setText("初始化 System 模式...");
@@ -277,7 +276,7 @@ public class MainActivity extends Activity {
         status.setText("初始化 Root...");
         new Thread(() -> {
             try {
-                Process p0 = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
+                java.lang.Process p0 = Runtime.getRuntime().exec(new String[]{"su", "-c", "id"});
                 p0.waitFor();
                 if (p0.exitValue() != 0) throw new Exception("未获得 root");
 
@@ -302,7 +301,7 @@ public class MainActivity extends Activity {
                         "chmod 666 /dev/uinput 2>/dev/null; " +
                         "(/data/local/tmp/fastkeys/tapd " + w + " " + h + " >/dev/null 2>&1 &)";
 
-                Process p1 = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+                java.lang.Process p1 = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
                 p1.waitFor();
 
                 boolean connected = false;
