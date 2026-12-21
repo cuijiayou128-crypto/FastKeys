@@ -103,7 +103,7 @@ public class FloatService extends Service {
     }
 
     boolean isLocalExec() {
-        return execMode == 0 || execMode == 2;
+        return execMode == 0 || execMode == 2 || sp.getBoolean("use_local_tapd", false);
     }
 
     int overlayType() {
@@ -249,7 +249,6 @@ public class FloatService extends Service {
             @Override
             public void run() {
                 if (!clicking || execMode != 3) return;
-                // 输入法模式连点器：连发空格，兼容跳跃/确认等
                 FastKeysImeService.sendKey(57);
                 imeHandler.postDelayed(this, Math.max(5, interval));
             }
@@ -284,6 +283,7 @@ public class FloatService extends Service {
             double sec = Math.max(0.01, interval / 1000.0);
             String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
             Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
+            m.setAccessible(true);
             shizukuClickProc = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
         } catch (Exception ignored) {}
     }
@@ -511,6 +511,7 @@ public class FloatService extends Service {
                 try {
                     String cmd = "input keyevent " + key;
                     Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
+                    m.setAccessible(true);
                     m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
                 } catch (Exception ignored) {}
             }
