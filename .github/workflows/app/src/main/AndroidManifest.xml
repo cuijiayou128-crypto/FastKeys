@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.INTERNET"/>
 
     <application
-        android:label="FastKeys"
+        android:label="FastKeys(cjy制作)"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity
@@ -20,5 +20,26 @@
         <service
             android:name=".FloatService"
             android:exported="false"/>
+
+        <service
+            android:name=".FastKeysImeService"
+            android:label="FastKeys 输入法"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/method"/>
+        </service>
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>
