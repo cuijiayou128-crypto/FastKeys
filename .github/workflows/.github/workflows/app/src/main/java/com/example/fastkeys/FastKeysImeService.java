@@ -22,7 +22,6 @@ public class FastKeysImeService extends InputMethodService {
 
     @Override
     public View onCreateInputView() {
-        // 极简占位，不弹出大键盘，不抢悬浮窗触摸
         FrameLayout v = new FrameLayout(this);
         v.setLayoutParams(new FrameLayout.LayoutParams(1, 1));
         return v;
