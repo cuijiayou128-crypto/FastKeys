@@ -11,18 +11,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Move misplaced files to root
+      - name: Setup project structure
         run: |
           shopt -s dotglob nullglob
           for f in .github/workflows/*; do
             base=$(basename "$f")
-            # 关键修改：明确排除 .github 目录和 build.yml 文件
             if [ "$base" != "build.yml" ] && [ "$base" != ".github" ]; then
               echo "Moving $f to ./$base"
               rm -rf "./$base"
               mv "$f" ./
             fi
           done
+          # 关键步骤：直接在项目根目录创建正确的 gradle.properties
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
+          echo "Checking gradle.properties:"
+          cat gradle.properties
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
