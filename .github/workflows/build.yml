@@ -11,20 +11,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Move misplaced files to root and fix pkill
+      - name: Move misplaced files to root
         run: |
           shopt -s dotglob nullglob
           for f in .github/workflows/*; do
             base=$(basename "$f")
-            if [ "$base" != "build.yml" ]; then
+            # 关键修改：明确排除 .github 目录和 build.yml 文件
+            if [ "$base" != "build.yml" ] && [ "$base" != ".github" ]; then
               echo "Moving $f to ./$base"
               rm -rf "./$base"
               mv "$f" ./
             fi
           done
-          sed -i 's|pkill -f /data/local/tmp/fastkeys/tapd 2>/dev/null;|killall tapd 2>/dev/null;|g; s|pkill -f /data/local/tmp/fastkeys/tapd|killall tapd 2>/dev/null|g' app/src/main/java/com/example/fastkeys/MainActivity.java app/src/main/java/com/example/fastkeys/FloatService.java
-          echo "=== 检查替换结果 ==="
-          grep -n "killall\|pkill" app/src/main/java/com/example/fastkeys/MainActivity.java app/src/main/java/com/example/fastkeys/FloatService.java || true
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
