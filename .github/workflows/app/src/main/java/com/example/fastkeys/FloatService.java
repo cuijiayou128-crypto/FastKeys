@@ -11,7 +11,9 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -19,8 +21,10 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,6 +53,9 @@ public class FloatService extends Service {
     boolean clicking = false;
     TextView clickToggle;
     Process shizukuClickProc;
+
+    Handler imeHandler = new Handler(Looper.getMainLooper());
+    Runnable imeClickRun = null;
 
     List<View> keyViews = new ArrayList<>();
     List<WindowManager.LayoutParams> keyLps = new ArrayList<>();
@@ -107,6 +114,8 @@ public class FloatService extends Service {
 
     void cleanupViews() {
         stopClicking();
+        stopImeClickLoop();
+        FastKeysImeService.stopRapid();
         if (clickPanel != null) { try { wm.removeView(clickPanel); } catch (Exception ignored) {} clickPanel = null; }
         if (targetCircle != null) { try { wm.removeView(targetCircle); } catch (Exception ignored) {} targetCircle = null; }
         for (View v : keyViews) { try { wm.removeView(v); } catch (Exception ignored) {} }
@@ -215,10 +224,16 @@ public class FloatService extends Service {
 
     void toggleClicking() {
         if (!clicking) {
+            if (execMode == 3 && !FastKeysImeService.isReady()) {
+                Toast.makeText(this, "请先切换并选中 FastKeys 输入法", Toast.LENGTH_SHORT).show();
+                return;
+            }
             clicking = true;
             clickToggle.setText("停止");
             targetCircle.setVisibility(View.GONE);
-            if (isLocalExec()) {
+            if (execMode == 3) {
+                startImeClickLoop();
+            } else if (isLocalExec()) {
                 send("START_TOUCH " + targetX + " " + targetY + " " + interval);
             } else {
                 startShizukuClickLoop();
@@ -228,12 +243,39 @@ public class FloatService extends Service {
         }
     }
 
+    void startImeClickLoop() {
+        stopImeClickLoop();
+        imeClickRun = new Runnable() {
+            @Override
+            public void run() {
+                if (!clicking || execMode != 3) return;
+                // 输入法模式连点器：连发空格，兼容跳跃/确认等
+                FastKeysImeService.sendKey(57);
+                imeHandler.postDelayed(this, Math.max(5, interval));
+            }
+        };
+        imeHandler.post(imeClickRun);
+    }
+
+    void stopImeClickLoop() {
+        if (imeClickRun != null) {
+            imeHandler.removeCallbacks(imeClickRun);
+            imeClickRun = null;
+        }
+    }
+
     void stopClicking() {
         clicking = false;
         if (clickToggle != null) clickToggle.setText("开始连点");
         if (targetCircle != null) targetCircle.setVisibility(View.VISIBLE);
-        if (isLocalExec()) send("STOP_TOUCH");
-        else stopShizukuClickLoop();
+        if (execMode == 3) {
+            stopImeClickLoop();
+            FastKeysImeService.stopRapid();
+        } else if (isLocalExec()) {
+            send("STOP_TOUCH");
+        } else {
+            stopShizukuClickLoop();
+        }
     }
 
     void startShizukuClickLoop() {
@@ -241,7 +283,8 @@ public class FloatService extends Service {
         try {
             double sec = Math.max(0.01, interval / 1000.0);
             String cmd = "while true; do input tap " + targetX + " " + targetY + "; sleep " + sec + "; done";
-            shizukuClickProc = Shizuku.newProcess(new String[]{"sh", "-c", cmd}, null, null);
+            Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
+            shizukuClickProc = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
         } catch (Exception ignored) {}
     }
 
@@ -306,9 +349,14 @@ public class FloatService extends Service {
                             moved = false;
                             downTime = System.currentTimeMillis();
                             v.setPressed(true);
-                            if (mode == 1 && isLocalExec()) {
-                                int kc = keyCode(expr);
-                                if (kc > 0) send("RAPID_START " + kc + " " + ms);
+                            if (mode == 1) {
+                                if (execMode == 3) {
+                                    int kc = keyCode(expr);
+                                    FastKeysImeService.startRapid(kc, ms);
+                                } else if (isLocalExec()) {
+                                    int kc = keyCode(expr);
+                                    if (kc > 0) send("RAPID_START " + kc + " " + ms);
+                                }
                             }
                             return true;
                         case MotionEvent.ACTION_MOVE:
@@ -328,18 +376,30 @@ public class FloatService extends Service {
                                 return true;
                             }
                             if (mode == 1) {
-                                if (isLocalExec()) send("RAPID_STOP");
+                                if (execMode == 3) {
+                                    FastKeysImeService.stopRapid();
+                                } else if (isLocalExec()) {
+                                    send("RAPID_STOP");
+                                }
                             } else if (mode == 2) {
                                 if (isDoubleClick(downTime)) {
                                     triggerKey(expr);
                                 } else {
                                     if (runningRapidExpr != null && runningRapidExpr.equals(expr)) {
                                         runningRapidExpr = null;
-                                        if (isLocalExec()) send("RAPID_STOP");
+                                        if (execMode == 3) {
+                                            FastKeysImeService.stopRapid();
+                                        } else if (isLocalExec()) {
+                                            send("RAPID_STOP");
+                                        }
                                     } else {
                                         runningRapidExpr = expr;
                                         int kc = keyCode(expr);
-                                        if (isLocalExec() && kc > 0) send("RAPID_START " + kc + " " + ms);
+                                        if (execMode == 3) {
+                                            FastKeysImeService.startRapid(kc, ms);
+                                        } else if (isLocalExec() && kc > 0) {
+                                            send("RAPID_START " + kc + " " + ms);
+                                        }
                                     }
                                 }
                             } else {
@@ -400,6 +460,32 @@ public class FloatService extends Service {
     }
 
     void triggerKey(String expr) {
+        if (execMode == 3) {
+            if (expr.contains("+")) {
+                List<Integer> list = new ArrayList<>();
+                for (String p : expr.split("\\+")) {
+                    int c = keyCode(p);
+                    if (c > 0) list.add(c);
+                }
+                int[] arr = new int[list.size()];
+                for (int i = 0; i < list.size(); i++) arr[i] = list.get(i);
+                FastKeysImeService.sendCombo(arr);
+            } else if (expr.contains(",")) {
+                List<Integer> list = new ArrayList<>();
+                for (String p : expr.split(",")) {
+                    int c = keyCode(p);
+                    if (c > 0) list.add(c);
+                }
+                int[] arr = new int[list.size()];
+                for (int i = 0; i < list.size(); i++) arr[i] = list.get(i);
+                FastKeysImeService.sendSeq(arr, 20);
+            } else {
+                int c = keyCode(expr);
+                FastKeysImeService.sendKey(c);
+            }
+            return;
+        }
+
         if (isLocalExec()) {
             if (expr.contains("+")) {
                 StringBuilder sb = new StringBuilder("COMBO");
@@ -423,7 +509,9 @@ public class FloatService extends Service {
             String key = keyName(expr);
             if (key != null) {
                 try {
-                    Shizuku.newProcess(new String[]{"input", "keyevent", key}, null, null);
+                    String cmd = "input keyevent " + key;
+                    Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
+                    m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
                 } catch (Exception ignored) {}
             }
         }
@@ -473,6 +561,8 @@ public class FloatService extends Service {
         send("STOP_TOUCH");
         send("RAPID_STOP");
         send("EXIT");
+        stopImeClickLoop();
+        FastKeysImeService.stopRapid();
         stopShizukuClickLoop();
         try { if (sock != null) sock.close(); } catch (Exception ignored) {}
         if (execMode == 0) {
@@ -508,6 +598,8 @@ public class FloatService extends Service {
             send("STOP_TOUCH");
             send("RAPID_STOP");
             send("EXIT");
+            stopImeClickLoop();
+            FastKeysImeService.stopRapid();
             stopShizukuClickLoop();
             try { if (sock != null) sock.close(); } catch (Exception ignored) {}
         }
