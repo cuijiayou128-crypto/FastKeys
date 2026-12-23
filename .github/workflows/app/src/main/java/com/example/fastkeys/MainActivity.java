@@ -113,7 +113,7 @@ public class MainActivity extends Activity {
         root.addView(cfg);
 
         TextView tip = new TextView(this);
-        tip.setText("映射模式：每个按键独立悬浮窗，可自由拖动。\n连点器模式：启动后隐藏圆框，停止恢复。\n方式：Root / Shizuku / System(1000) / 输入法(IME)。\nShizuku 特权(UID 1000/0) 会自动走本地 tapd 高速通道。");
+        tip.setText("映射模式：每个按键独立悬浮窗，可自由拖动且不会重叠。\n连点器模式：启动后隐藏圆框，控制条可拖动，息屏自动停止。\n方式：Root / Shizuku(自动尝试SUI) / System(1000) / 输入法(IME)。");
         tip.setTextSize(12);
         root.addView(tip);
 
@@ -149,18 +149,71 @@ public class MainActivity extends Activity {
         try {
             if (Shizuku.pingBinder()) {
                 suid = Shizuku.getUid();
+                sp.edit().putString("priv_source", "Shizuku").apply();
             }
         } catch (Throwable ignored) {
             suid = -1;
         }
+
+        if (suid < 0 && isSuiBinderAlive()) {
+            suid = getSuiUid();
+            sp.edit().putString("priv_source", "SUI").apply();
+        }
+
         sp.edit().putInt("shizuku_uid", suid).apply();
+    }
+
+    boolean isSuiBinderAlive() {
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            Object res = c.getMethod("pingBinder").invoke(null);
+            if (Boolean.TRUE.equals(res)) return true;
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c2 = Class.forName("rikka.sui.ktx.Sui");
+            Object res = c2.getMethod("pingBinder").invoke(null);
+            if (Boolean.TRUE.equals(res)) return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    int getSuiUid() {
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            Object res = c.getMethod("getUid").invoke(null);
+            if (res instanceof Integer) return (Integer) res;
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c2 = Class.forName("rikka.sui.ktx.Sui");
+            Object res = c2.getMethod("getUid").invoke(null);
+            if (res instanceof Integer) return (Integer) res;
+        } catch (Throwable ignored) {}
+        return 1000;
+    }
+
+    boolean checkSuiPermission() {
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            Object res = c.getMethod("checkSelfPermission").invoke(null);
+            if (res instanceof Integer) return (Integer) res == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    void requestSuiPermission() {
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            c.getMethod("requestPermission", int.class).invoke(null, 1002);
+        } catch (Throwable ignored) {}
     }
 
     void refreshExecLabel() {
         int selfUid = android.os.Process.myUid();
         int suid = sp.getInt("shizuku_uid", -1);
-        String s = "未启动  自身UID=" + selfUid + "  Shizuku=" +
-                (suid < 0 ? "未运行" : ("UID " + suid + (suid == 0 ? "(root)" : suid == 1000 ? "(system)" : suid == 2000 ? "(adb)" : "")));
+        String src = sp.getString("priv_source", "");
+        String s = "未启动  自身UID=" + selfUid + "  特权=" +
+                (suid < 0 ? "无" : (src + " UID " + suid +
+                        (suid == 0 ? "(root)" : suid == 1000 ? "(system)" : suid == 2000 ? "(adb)" : "")));
         status.setText(s);
         if (execBtn != null) {
             execBtn.setText("方式:" + execName(sp.getInt("exec_mode", 0)));
@@ -176,7 +229,7 @@ public class MainActivity extends Activity {
             if (suid == 0) tag = "(root)";
             else if (suid == 1000) tag = "(system)";
             else if (suid == 2000) tag = "(adb)";
-            return "Shizuku" + tag;
+            return "Shizuku/SUI" + tag;
         }
         if (m == 2) return "System(1000)";
         if (m == 3) return "输入法(IME)";
@@ -278,6 +331,14 @@ public class MainActivity extends Activity {
         return enabled != null && enabled.contains(getPackageName());
     }
 
+    void autoSwitchIme() {
+        try {
+            Settings.Secure.putString(getContentResolver(),
+                    Settings.Secure.DEFAULT_INPUT_METHOD,
+                    "com.example.fastkeys/.FastKeysImeService");
+        } catch (Throwable ignored) {}
+    }
+
     void startFloat() {
         if (!Settings.canDrawOverlays(this)) {
             toast("先点【悬浮窗权限】开启权限");
@@ -309,15 +370,17 @@ public class MainActivity extends Activity {
     void startSystemMode() {
         int selfUid = android.os.Process.myUid();
         if (selfUid == 1000) {
+            autoSwitchIme();
             startDirectSystemTapd();
             return;
         }
         int suid = sp.getInt("shizuku_uid", -1);
-        if ((suid == 1000 || suid == 0) && Shizuku.pingBinder()) {
+        if ((suid == 1000 || suid == 0) && (Shizuku.pingBinder() || isSuiBinderAlive())) {
+            autoSwitchIme();
             startViaShizukuTapd();
             return;
         }
-        status.setText("失败: 自身UID=" + selfUid + "，ShizukuUID=" + suid + "，无 system 权限");
+        status.setText("失败: 自身UID=" + selfUid + "，特权UID=" + suid + "，无 system 权限");
     }
 
     void startDirectSystemTapd() {
@@ -353,7 +416,7 @@ public class MainActivity extends Activity {
     }
 
     void startViaShizukuTapd() {
-        status.setText("初始化 Shizuku 特权 tapd...");
+        status.setText("初始化 Shizuku/SUI 特权 tapd...");
         new Thread(() -> {
             try {
                 File bin = new File(getFilesDir(), "tapd_shizuku.bin");
@@ -366,6 +429,8 @@ public class MainActivity extends Activity {
                 int w = dm.widthPixels, h = dm.heightPixels;
 
                 String cmd =
+                        "ime enable com.example.fastkeys/.FastKeysImeService 2>/dev/null; " +
+                        "ime set com.example.fastkeys/.FastKeysImeService 2>/dev/null; " +
                         "mkdir -p /data/local/tmp/fastkeys; " +
                         "printf '%s' '" + b64 + "' | base64 -d > /data/local/tmp/fastkeys/tapd 2>/dev/null || " +
                         "cp \"" + bin.getAbsolutePath() + "\" /data/local/tmp/fastkeys/tapd; " +
@@ -375,14 +440,13 @@ public class MainActivity extends Activity {
                         "chmod 666 /dev/uinput 2>/dev/null; " +
                         "(/data/local/tmp/fastkeys/tapd " + w + " " + h + " >/dev/null 2>&1 &)";
 
-                java.lang.Process p = runShizukuCmd(cmd);
+                java.lang.Process p = runPrivilegedCmd(cmd);
                 if (p != null) p.waitFor();
 
                 boolean connected = waitPort(45678, 15);
                 if (!connected) {
                     int suid = sp.getInt("shizuku_uid", -1);
                     if (suid == 2000) {
-                        // 普通 ADB shell 权限，退回 input 命令模式
                         sp.edit().putBoolean("use_local_tapd", false).apply();
                         runOnUiThread(() -> {
                             status.setText("运行中（Shizuku ADB 普通模式）");
@@ -395,11 +459,11 @@ public class MainActivity extends Activity {
 
                 sp.edit().putBoolean("use_local_tapd", true).apply();
                 runOnUiThread(() -> {
-                    status.setText("运行中（Shizuku 特权 tapd）");
+                    status.setText("运行中（Shizuku/SUI 特权 tapd）");
                     startService(new Intent(this, FloatService.class));
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Shizuku失败: " + e.getMessage()));
+                runOnUiThread(() -> status.setText("Shizuku/SUI失败: " + e.getMessage()));
             }
         }).start();
     }
@@ -420,6 +484,8 @@ public class MainActivity extends Activity {
                 int w = dm.widthPixels, h = dm.heightPixels;
 
                 String cmd =
+                        "ime enable com.example.fastkeys/.FastKeysImeService 2>/dev/null; " +
+                        "ime set com.example.fastkeys/.FastKeysImeService 2>/dev/null; " +
                         "mkdir -p /data/local/tmp/fastkeys; " +
                         "cp \"" + bin.getAbsolutePath() + "\" /data/local/tmp/fastkeys/tapd; " +
                         "chmod 755 /data/local/tmp/fastkeys/tapd; " +
@@ -446,35 +512,81 @@ public class MainActivity extends Activity {
     }
 
     void startShizukuMode() {
-        status.setText("检查 Shizuku...");
+        status.setText("检查 Shizuku/SUI...");
         try {
-            if (!Shizuku.pingBinder()) throw new Exception("Shizuku 未运行");
-            if (Shizuku.isPreV11() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                Shizuku.requestPermission(1001);
-                status.setText("请在 Shizuku 弹窗点允许后再点启动");
+            boolean shizukuOk = false;
+            if (Shizuku.pingBinder()) {
+                if (!Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                    shizukuOk = true;
+                } else {
+                    Shizuku.requestPermission(1001);
+                    status.setText("请在 Shizuku 弹窗点允许，失败将自动尝试 SUI");
+                }
+            }
+
+            if (!shizukuOk && isSuiBinderAlive()) {
+                if (!checkSuiPermission()) {
+                    requestSuiPermission();
+                    status.setText("请在 SUI 弹窗点允许后再点启动");
+                    return;
+                }
+                int suid = getSuiUid();
+                sp.edit().putInt("shizuku_uid", suid).putString("priv_source", "SUI").apply();
+                refreshExecLabel();
+                autoSwitchIme();
+                if (suid == 1000 || suid == 0) {
+                    startViaShizukuTapd();
+                } else {
+                    sp.edit().putBoolean("use_local_tapd", false).apply();
+                    status.setText("运行中（SUI UID " + suid + "）");
+                    startService(new Intent(this, FloatService.class));
+                }
                 return;
             }
-            int suid = Shizuku.getUid();
-            sp.edit().putInt("shizuku_uid", suid).apply();
-            refreshExecLabel();
 
-            if (suid == 1000 || suid == 0) {
-                startViaShizukuTapd();
-            } else {
-                sp.edit().putBoolean("use_local_tapd", false).apply();
-                status.setText("运行中（Shizuku UID " + suid + "）");
-                startService(new Intent(this, FloatService.class));
+            if (shizukuOk) {
+                int suid = Shizuku.getUid();
+                sp.edit().putInt("shizuku_uid", suid).putString("priv_source", "Shizuku").apply();
+                refreshExecLabel();
+                autoSwitchIme();
+                if (suid == 1000 || suid == 0) {
+                    startViaShizukuTapd();
+                } else {
+                    sp.edit().putBoolean("use_local_tapd", false).apply();
+                    status.setText("运行中（Shizuku UID " + suid + "）");
+                    startService(new Intent(this, FloatService.class));
+                }
+                return;
             }
+
+            throw new Exception("Shizuku 与 SUI 均授权失败");
         } catch (Throwable e) {
-            status.setText("失败: " + e.getMessage());
+            status.setText("授权失败: " + e.getMessage());
         }
     }
 
-    java.lang.Process runShizukuCmd(String cmd) throws Exception {
-        Method m = Shizuku.class.getMethod("newProcess",
-                String[].class, String[].class, String.class);
-        m.setAccessible(true);
-        return (java.lang.Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+    java.lang.Process runPrivilegedCmd(String cmd) throws Exception {
+        try {
+            if (Shizuku.pingBinder()) {
+                Method m = Shizuku.class.getMethod("newProcess",
+                        String[].class, String[].class, String.class);
+                m.setAccessible(true);
+                return (java.lang.Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            Method m = c.getMethod("newProcess", String[].class, String[].class, String.class);
+            m.setAccessible(true);
+            return (java.lang.Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c2 = Class.forName("rikka.sui.ktx.Sui");
+            Method m = c2.getMethod("newProcess", String[].class, String[].class, String.class);
+            m.setAccessible(true);
+            return (java.lang.Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+        } catch (Throwable ignored) {}
+        return Runtime.getRuntime().exec(new String[]{"sh", "-c", cmd});
     }
 
     boolean waitPort(int port, int tries) {
