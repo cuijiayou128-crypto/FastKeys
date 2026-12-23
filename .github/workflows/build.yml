@@ -23,15 +23,12 @@ jobs:
             fi
           done
 
-          # 关键：强制确保 FastKeysImeService.java 在正确的源码目录
           mkdir -p app/src/main/java/com/example/fastkeys
-          # 尝试从多个可能的位置查找并复制
           find . -name "FastKeysImeService.java" -exec cp {} app/src/main/java/com/example/fastkeys/ \;
-          
+
           echo "=== 检查 Java 文件 ==="
           ls -la app/src/main/java/com/example/fastkeys/
 
-          # 生成 method.xml 和 gradle.properties
           mkdir -p app/src/main/res/xml
           printf '%s\n' \
             '<?xml version="1.0" encoding="utf-8"?>' \
@@ -78,8 +75,32 @@ jobs:
           gradle clean --no-daemon
           gradle assembleDebug --no-daemon
 
+      - name: Re-sign APK with fixed AOSP testkey
+        run: |
+          curl -sL "https://android.googlesource.com/platform/build/+/refs/heads/main/target/product/security/testkey.pk8?format=TEXT" | base64 -d > testkey.pk8
+          curl -sL "https://android.googlesource.com/platform/build/+/refs/heads/main/target/product/security/testkey.x509.pem?format=TEXT" | base64 -d > testkey.x509.pem
+          ls -lh testkey.pk8 testkey.x509.pem
+
+          cp app/build/outputs/apk/debug/app-debug.apk unsigned_raw.apk
+          zip -d unsigned_raw.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/MANIFEST.MF' 2>/dev/null || true
+
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          echo "Using build-tools: $BT"
+
+          "$BT/zipalign" -f -p 4 unsigned_raw.apk app-aligned.apk
+          "$BT/apksigner" sign \
+            --key testkey.pk8 \
+            --cert testkey.x509.pem \
+            --min-sdk-version 26 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --out FastKeys-fixed.apk \
+            app-aligned.apk
+
+          "$BT/apksigner" verify --print-certs FastKeys-fixed.apk
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: FastKeys-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: FastKeys-fixed.apk
