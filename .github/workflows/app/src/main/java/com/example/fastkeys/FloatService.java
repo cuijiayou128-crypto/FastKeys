@@ -12,12 +12,14 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -48,8 +50,10 @@ public class FloatService extends Service {
     int appMode = 0;
     int execMode = 0;
     int circleDp = 34;
+    int screenW = 1080, screenH = 2400;
 
     LinearLayout clickPanel;
+    WindowManager.LayoutParams clickPanelLp;
     View targetCircle;
     WindowManager.LayoutParams circleLp;
     int targetX = 540, targetY = 1000;
@@ -71,6 +75,12 @@ public class FloatService extends Service {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         sp = getSharedPreferences("cfg", MODE_PRIVATE);
+
+        DisplayMetrics dm = new DisplayMetrics();
+        wm.getDefaultDisplay().getRealMetrics(dm);
+        screenW = dm.widthPixels;
+        screenH = dm.heightPixels;
+
         startForeground(1, buildNotif());
 
         screenOffReceiver = new BroadcastReceiver() {
@@ -214,6 +224,14 @@ public class FloatService extends Service {
         clickPanel.setBackground(bg);
         clickPanel.setPadding(dp(6), dp(4), dp(6), dp(4));
 
+        // 新增拖动手柄
+        TextView dragHandle = new TextView(this);
+        dragHandle.setText("≡");
+        dragHandle.setTextColor(Color.parseColor("#AAAAAA"));
+        dragHandle.setTextSize(14);
+        dragHandle.setPadding(dp(6), dp(6), dp(6), dp(6));
+        clickPanel.addView(dragHandle);
+
         clickToggle = new TextView(this);
         clickToggle.setText("开始连点");
         clickToggle.setTextColor(Color.WHITE);
@@ -240,17 +258,43 @@ public class FloatService extends Service {
         clickPanel.addView(msBtn);
         clickPanel.addView(close);
 
-        WindowManager.LayoutParams panelLp = new WindowManager.LayoutParams(
+        clickPanelLp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
                         WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
-        panelLp.gravity = Gravity.TOP | Gravity.START;
-        panelLp.x = dp(20);
-        panelLp.y = dp(120);
-        wm.addView(clickPanel, panelLp);
+        clickPanelLp.gravity = Gravity.TOP | Gravity.START;
+        clickPanelLp.x = sp.getInt("panel_x", dp(20));
+        clickPanelLp.y = sp.getInt("panel_y", dp(120));
+
+        dragHandle.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY;
+            int startX, startY;
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downRawX = e.getRawX();
+                        downRawY = e.getRawY();
+                        startX = clickPanelLp.x;
+                        startY = clickPanelLp.y;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        clickPanelLp.x = startX + (int)(e.getRawX() - downRawX);
+                        clickPanelLp.y = startY + (int)(e.getRawY() - downRawY);
+                        wm.updateViewLayout(clickPanel, clickPanelLp);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        sp.edit().putInt("panel_x", clickPanelLp.x).putInt("panel_y", clickPanelLp.y).apply();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        wm.addView(clickPanel, clickPanelLp);
     }
 
     void toggleClicking() {
@@ -345,9 +389,54 @@ public class FloatService extends Service {
         }
     }
 
+    // 重叠检测与空位查找
+    boolean overlapsOtherKey(int selfIdx, int nx, int ny) {
+        int w = dp(68);
+        int h = dp(44);
+        Rect cand = new Rect(nx, ny, nx + w, ny + h);
+        cand.inset(-dp(4), -dp(4));
+        for (int j = 0; j < keyLps.size(); j++) {
+            if (j == selfIdx) continue;
+            WindowManager.LayoutParams q = keyLps.get(j);
+            Rect other = new Rect(q.x, q.y, q.x + w, q.y + h);
+            if (Rect.intersects(cand, other)) return true;
+        }
+        return false;
+    }
+
+    int[] findFreePos(int desiredX, int desiredY) {
+        int w = dp(68);
+        int h = dp(44);
+        int stepX = w + dp(8);
+        int stepY = h + dp(8);
+
+        if (!overlapsOtherKey(-1, desiredX, desiredY)) {
+            return new int[]{desiredX, desiredY};
+        }
+
+        // 螺旋/网格向外找空位
+        for (int ring = 1; ring <= 12; ring++) {
+            for (int dy = -ring; dy <= ring; dy++) {
+                for (int dx = -ring; dx <= ring; dx++) {
+                    if (Math.abs(dx) != ring && Math.abs(dy) != ring) continue;
+                    int tx = desiredX + dx * stepX;
+                    int ty = desiredY + dy * stepY;
+                    if (tx < dp(8) || ty < dp(8) || tx + w > screenW - dp(8) || ty + h > screenH - dp(8)) continue;
+                    if (!overlapsOtherKey(-1, tx, ty)) {
+                        return new int[]{tx, ty};
+                    }
+                }
+            }
+        }
+        return new int[]{desiredX, desiredY};
+    }
+
     void buildMappingMode() {
         String[] lines = sp.getString("btns",
                 "Q|Q|1|20|100|300\nE|E|1|20|200|300\nW|W|1|20|100|420\n跳|SPACE|0|20|200|420").split("\n");
+
+        int w = dp(68);
+        int h = dp(44);
 
         for (int i = 0; i < lines.length; i++) {
             if (lines[i].trim().isEmpty()) continue;
@@ -359,6 +448,14 @@ public class FloatService extends Service {
             int ms = getInt(q, 3, 20);
             int x = getInt(q, 4, 100);
             int y = getInt(q, 5, 300 + i * 110);
+
+            // 如果初始位置会和已有按键重叠，自动找空位
+            int[] pos = findFreePos(x, y);
+            if (pos[0] != x || pos[1] != y) {
+                x = pos[0];
+                y = pos[1];
+                saveKeyPos(idx, x, y);
+            }
 
             Button b = new Button(this);
             b.setText(label);
@@ -372,7 +469,7 @@ public class FloatService extends Service {
             b.setBackground(bgb);
 
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    dp(68), dp(44),
+                    w, h,
                     overlayType(),
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
                             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
@@ -417,7 +514,8 @@ public class FloatService extends Service {
                             int nx = startX + (int)(e.getRawX() - downRawX);
                             int ny = startY + (int)(e.getRawY() - downRawY);
                             if (Math.abs(nx - startX) > 6 || Math.abs(ny - startY) > 6) moved = true;
-                            if (moved) {
+                            // 关键：只在目标位置不与其它按键重叠时才移动过去
+                            if (moved && !overlapsOtherKey(idx, nx, ny)) {
                                 lp.x = nx; lp.y = ny;
                                 wm.updateViewLayout(v, lp);
                             }
@@ -564,12 +662,35 @@ public class FloatService extends Service {
             if (key != null) {
                 try {
                     String cmd = "input keyevent " + key;
-                    Method m = Shizuku.class.getMethod("newProcess", String[].class, String[].class, String.class);
-                    m.setAccessible(true);
-                    m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                    runPrivilegedCmd(cmd);
                 } catch (Exception ignored) {}
             }
         }
+    }
+
+    void runPrivilegedCmd(String cmd) {
+        try {
+            if (Shizuku.pingBinder()) {
+                Method m = Shizuku.class.getMethod("newProcess",
+                        String[].class, String[].class, String.class);
+                m.setAccessible(true);
+                m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c = Class.forName("rikka.sui.Sui");
+            Method m = c.getMethod("newProcess", String[].class, String[].class, String.class);
+            m.setAccessible(true);
+            m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+            return;
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> c2 = Class.forName("rikka.sui.ktx.Sui");
+            Method m = c2.getMethod("newProcess", String[].class, String[].class, String.class);
+            m.setAccessible(true);
+            m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
+        } catch (Throwable ignored) {}
     }
 
     int keyCode(String s) {
