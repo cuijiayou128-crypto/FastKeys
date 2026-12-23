@@ -331,12 +331,23 @@ public class MainActivity extends Activity {
         return enabled != null && enabled.contains(getPackageName());
     }
 
-    void autoSwitchIme() {
+    boolean autoSwitchImeWithNotice() {
+        boolean ok = false;
         try {
             Settings.Secure.putString(getContentResolver(),
                     Settings.Secure.DEFAULT_INPUT_METHOD,
                     "com.example.fastkeys/.FastKeysImeService");
         } catch (Throwable ignored) {}
+        try {
+            String cur = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            if (cur != null && cur.contains("com.example.fastkeys")) ok = true;
+        } catch (Throwable ignored) {}
+        if (ok) {
+            toast("已自动切换输入法为 FastKeys");
+        } else {
+            toast("请点【切输入法】选择 FastKeys 输入法");
+        }
+        return ok;
     }
 
     void startFloat() {
@@ -370,13 +381,13 @@ public class MainActivity extends Activity {
     void startSystemMode() {
         int selfUid = android.os.Process.myUid();
         if (selfUid == 1000) {
-            autoSwitchIme();
+            autoSwitchImeWithNotice();
             startDirectSystemTapd();
             return;
         }
         int suid = sp.getInt("shizuku_uid", -1);
         if ((suid == 1000 || suid == 0) && (Shizuku.pingBinder() || isSuiBinderAlive())) {
-            autoSwitchIme();
+            autoSwitchImeWithNotice();
             startViaShizukuTapd();
             return;
         }
@@ -416,8 +427,9 @@ public class MainActivity extends Activity {
     }
 
     void startViaShizukuTapd() {
-        status.setText("初始化 Shizuku/SUI 特权 tapd...");
+        status.setText("初始化 Shizuku/SUI 模式...");
         new Thread(() -> {
+            boolean localOk = false;
             try {
                 File bin = new File(getFilesDir(), "tapd_shizuku.bin");
                 copyAsset("tapd", bin);
@@ -443,29 +455,35 @@ public class MainActivity extends Activity {
                 java.lang.Process p = runPrivilegedCmd(cmd);
                 if (p != null) p.waitFor();
 
-                boolean connected = waitPort(45678, 15);
-                if (!connected) {
-                    int suid = sp.getInt("shizuku_uid", -1);
-                    if (suid == 2000) {
-                        sp.edit().putBoolean("use_local_tapd", false).apply();
-                        runOnUiThread(() -> {
-                            status.setText("运行中（Shizuku ADB 普通模式）");
-                            startService(new Intent(this, FloatService.class));
-                        });
-                        return;
-                    }
-                    throw new Exception("tapd 端口未监听");
-                }
-
-                sp.edit().putBoolean("use_local_tapd", true).apply();
-                runOnUiThread(() -> {
-                    status.setText("运行中（Shizuku/SUI 特权 tapd）");
-                    startService(new Intent(this, FloatService.class));
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> status.setText("Shizuku/SUI失败: " + e.getMessage()));
+                localOk = waitPort(45678, 10);
+            } catch (Throwable ignored) {
+                localOk = false;
             }
+
+            sp.edit().putBoolean("use_local_tapd", localOk).apply();
+            final boolean ok = localOk;
+            runOnUiThread(() -> {
+                if (ok) {
+                    status.setText("运行中（Shizuku/SUI 本地 tapd）");
+                } else {
+                    status.setText("运行中（Shizuku/SUI 命令模式，tapd不可用已回退）");
+                    toast("已回退 Shizuku/SUI 命令模式");
+                }
+                checkImeAfterSwitch();
+                startService(new Intent(this, FloatService.class));
+            });
         }).start();
+    }
+
+    void checkImeAfterSwitch() {
+        try {
+            String cur = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            if (cur != null && cur.contains("com.example.fastkeys")) {
+                toast("已自动切换输入法为 FastKeys");
+            } else {
+                toast("请点【切输入法】选择 FastKeys 输入法");
+            }
+        } catch (Throwable ignored) {}
     }
 
     void startRootMode() {
@@ -503,6 +521,7 @@ public class MainActivity extends Activity {
                 sp.edit().putBoolean("use_local_tapd", true).apply();
                 runOnUiThread(() -> {
                     status.setText("运行中（Root）");
+                    checkImeAfterSwitch();
                     startService(new Intent(this, FloatService.class));
                 });
             } catch (Exception e) {
@@ -533,14 +552,8 @@ public class MainActivity extends Activity {
                 int suid = getSuiUid();
                 sp.edit().putInt("shizuku_uid", suid).putString("priv_source", "SUI").apply();
                 refreshExecLabel();
-                autoSwitchIme();
-                if (suid == 1000 || suid == 0) {
-                    startViaShizukuTapd();
-                } else {
-                    sp.edit().putBoolean("use_local_tapd", false).apply();
-                    status.setText("运行中（SUI UID " + suid + "）");
-                    startService(new Intent(this, FloatService.class));
-                }
+                autoSwitchImeWithNotice();
+                startViaShizukuTapd();
                 return;
             }
 
@@ -548,14 +561,8 @@ public class MainActivity extends Activity {
                 int suid = Shizuku.getUid();
                 sp.edit().putInt("shizuku_uid", suid).putString("priv_source", "Shizuku").apply();
                 refreshExecLabel();
-                autoSwitchIme();
-                if (suid == 1000 || suid == 0) {
-                    startViaShizukuTapd();
-                } else {
-                    sp.edit().putBoolean("use_local_tapd", false).apply();
-                    status.setText("运行中（Shizuku UID " + suid + "）");
-                    startService(new Intent(this, FloatService.class));
-                }
+                autoSwitchImeWithNotice();
+                startViaShizukuTapd();
                 return;
             }
 
